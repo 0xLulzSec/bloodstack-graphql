@@ -68,7 +68,7 @@ fn run_vars(query: str, variables_json: str) -> str {
     let user_typed = obj([("__typename", text("User")), ("id", text("1")), ("name", text("Ana")), ("role", text("ADMIN")), ("friends", .List(Vec.new<Value>()))])
     let root = obj([
         ("users", .List([ana(), budi()])),
-        ("node", ana()),
+        ("node", obj([("__typename", text("User")), ("id", text("1")), ("name", text("Ana")), ("role", text("ADMIN")), ("friends", .List(Vec.new<Value>()))])),
         ("search", .List([user_typed, post])),
         ("strict", .Null),
     ])
@@ -294,10 +294,10 @@ test "parse failure through execute_json is an error envelope" {
 test "depth limit" {
     let deep = "{ users { friends { friends { friends { name } } } } }"
     let root = obj([("users", .List([budi()]))])
-    let out = execute_json(test_schema(), deep, root, "", "", Resolvers.new(), .Null, limits(3, 1000))
+    let out = execute_json(test_schema(), deep, root, "", "", Resolvers.new(), .Null, limits(3, 100000))
     assert out.contains("DEPTH_LIMIT_EXCEEDED")
     assert !out.contains("\"data\"")
-    let ok = execute_json(test_schema(), deep, root, "", "", Resolvers.new(), .Null, limits(6, 1000))
+    let ok = execute_json(test_schema(), deep, root, "", "", Resolvers.new(), .Null, limits(6, 100000))
     assert ok.contains("\"data\"")
 }
 
@@ -478,7 +478,7 @@ fn resolve_secret_t(parent: Value, args: Value, context: Value) -> Result<Value,
 }
 
 fn run_auth(query: str, context: Value) -> str {
-    let user = obj([("id", text("1")), ("name", text("Ana")), ("secret", text("parent-secret-value")), ("token", text("tok-123")), ("profile", text("profile-value"))])
+    let user = obj([("__typename", text("User")), ("id", text("1")), ("name", text("Ana")), ("secret", text("parent-secret-value")), ("token", text("tok-123")), ("profile", text("profile-value"))])
     let root = obj([("user", user.clone()), ("node", user.clone()), ("vault", obj([("code", text("vault-code"))])), ("greeting", text("hi")), ("admin_only", text("admin-value"))])
     let resolvers = Resolvers.new()
     resolvers.add("User", "secret", resolve_secret_t)
@@ -548,13 +548,13 @@ test "deprecated and specifiedBy directives are recorded" {
     let r = parse_schema("scalar Url @specifiedBy(url: \"https://example.com/url\") enum Color { RED GREEN @deprecated(reason: \"use RED\") } type Query { old: String @deprecated(reason: \"gone\") site: Url color: Color }")
     let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
     let root = obj([("old", text("x")), ("site", text("https://example.com")), ("color", text("RED"))])
-    let out = execute_json(s, "{ __type(name: \"Query\") { fields { name isDeprecated deprecationReason } } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    let out = execute_json(s, "{ __type(name: \"Query\") { fields(includeDeprecated: true) { name isDeprecated deprecationReason } } }", root, "", "", Resolvers.new(), .Null, default_limits())
     assert out.contains("\"name\":\"old\"")
     assert out.contains("\"isDeprecated\":true")
     assert out.contains("gone")
     let scalar_out = execute_json(s, "{ __type(name: \"Url\") { specifiedByURL } }", root, "", "", Resolvers.new(), .Null, default_limits())
     assert scalar_out.contains("https://example.com/url")
-    let enum_out = execute_json(s, "{ __type(name: \"Color\") { enumValues { name isDeprecated } } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    let enum_out = execute_json(s, "{ __type(name: \"Color\") { enumValues(includeDeprecated: true) { name isDeprecated } } }", root, "", "", Resolvers.new(), .Null, default_limits())
     assert enum_out.contains("\"name\":\"GREEN\",\"isDeprecated\":true")
 }
 
@@ -592,10 +592,14 @@ test "deny-by-default requires an explicit policy per field" {
     // No hook: only @auth-carrying fields (with the role) and
     // __typename resolve; plain fields are denied.
     let out = execute_json_with_authz(auth_schema(), "{ __typename greeting admin_only }", root, "", "", Resolvers.new(), obj([("roles", .List([text("ADMIN")]))]), default_limits(), Authz.deny_by_default())
-    assert out.contains("\"__typename\":\"Query\"")
-    assert out.contains("\"greeting\":null")
-    assert out.contains("\"admin_only\":\"admin-value\"")
+    // greeting is String! and has no policy, so its denial bubbles
+    // the whole data object to null.
+    assert out.contains("\"data\":null")
+    assert !out.contains("\"hi\"")
     assert out.contains("FORBIDDEN")
+    let typed = execute_json_with_authz(auth_schema(), "{ __typename admin_only }", root, "", "", Resolvers.new(), obj([("roles", .List([text("ADMIN")]))]), default_limits(), Authz.deny_by_default())
+    assert typed.contains("\"__typename\":\"Query\"")
+    assert typed.contains("\"admin_only\":\"admin-value\"")
     // A hook explicitly allowing public fields opens exactly those.
     let hooked = execute_json_with_authz(auth_schema(), "{ greeting user(id: \"1\") { name secret } }", root, "", "", Resolvers.new(), obj([("roles", .List([text("ADMIN")]))]), default_limits(), Authz.deny_by_default_with(authz_public_t))
     assert hooked.contains("\"greeting\":\"hi\"")
@@ -615,4 +619,1396 @@ test "builder field_auth is enforced like SDL auth" {
     assert !anon.contains("closed-value")
     let admin = execute_json(s, "{ closed }", root, "", "", Resolvers.new(), obj([("role", text("ADMIN"))]), default_limits())
     assert admin.contains("closed-value")
+}
+
+// ---------- G-4: weighted complexity, pagination, response caps, timeout ----------
+
+fn clock_const_t(step: u64) -> u64 { 0 }
+
+fn clock_advancing_t(step: u64) -> u64 { step * 1000 }
+
+fn many_strings_t(n: u64) -> Value {
+    let items = Vec.new<Value>()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        items.push(text("item-${i}"))
+        i = i + 1
+    }
+    .List(items)
+}
+
+test "weighted complexity charges list and pagination multipliers" {
+    let q = "{ users { friends { friends { name } } } }"
+    let doc = match parse_document(q) { .Ok(v) => v, .Err(_) => Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() } }
+    // friends defaults to first: 2; users is an unpaginated list (x10).
+    // inner friends 1+2=3, outer 1+2*3=7, users 1+10*7=71.
+    assert operation_weighted_complexity(test_schema(), doc, doc.operations[0], obj([]), default_limits()) == 71
+    let q1 = "{ users { friends(first: 1) { friends(first: 1) { name } } } }"
+    let doc1 = match parse_document(q1) { .Ok(v) => v, .Err(_) => Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() } }
+    assert operation_weighted_complexity(test_schema(), doc1, doc1.operations[0], obj([]), default_limits()) == 31
+    // A field-count complexity of 4 must not slip a weighted cost of 71
+    // past a limit of 50.
+    let root = obj([("users", .List([budi()]))])
+    let out = execute_json(test_schema(), q, root, "", "", Resolvers.new(), .Null, limits(12, 50))
+    assert out.contains("COMPLEXITY_LIMIT_EXCEEDED")
+    assert !out.contains("\"data\"")
+    // Introspection carries a base weight.
+    let qi = "{ __schema { queryType { name } } }"
+    let doci = match parse_document(qi) { .Ok(v) => v, .Err(_) => Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() } }
+    assert operation_weighted_complexity(test_schema(), doci, doci.operations[0], obj([]), default_limits()) == 102
+}
+
+test "pagination cap rejects literal, variable, input-object, and negative page sizes" {
+    let literal = run("{ users { friends(first: 100000) { name } } }")
+    assert literal.contains("PAGINATION_LIMIT_EXCEEDED")
+    assert !literal.contains("\"data\"")
+    let variable = run_vars("query ($$n: Int) { users { friends(first: $$n) { name } } }", "{\"n\": 100000}")
+    assert variable.contains("PAGINATION_LIMIT_EXCEEDED")
+    assert !variable.contains("\"data\"")
+    let in_filter = run("{ users(filter: { limit: 100000 }) { name } }")
+    assert in_filter.contains("PAGINATION_LIMIT_EXCEEDED")
+    assert !in_filter.contains("\"data\"")
+    let in_variable_filter = run_vars("query ($$f: UserFilter) { users(filter: $$f) { name } }", "{\"f\": {\"limit\": 100000}}")
+    assert in_variable_filter.contains("PAGINATION_LIMIT_EXCEEDED")
+    assert !in_variable_filter.contains("\"data\"")
+    let negative = run("{ users { friends(first: -1) { name } } }")
+    assert negative.contains("BAD_USER_INPUT")
+    assert !negative.contains("\"data\"")
+    // A tighter explicit cap applies, and a page size at the cap works.
+    let root = obj([("users", .List([budi()]))])
+    let capped = execute_json(test_schema(), "{ users { friends(first: 3) { name } } }", root, "", "", Resolvers.new(), .Null, default_limits().with_max_page_size(2))
+    assert capped.contains("PAGINATION_LIMIT_EXCEEDED")
+    let at_cap = execute_json(test_schema(), "{ users { friends(first: 2) { name } } }", root, "", "", Resolvers.new(), .Null, default_limits().with_max_page_size(2))
+    assert at_cap.contains("\"name\":\"Ana\"")
+}
+
+test "response node and byte caps stop expansion, preserving siblings" {
+    let s = Schema.new("Query")
+    s.add(object_type("Query", [field("ok", "String"), field("items", "[String]"), field("big", "String")]))
+    let big = ""
+    let i: u64 = 0
+    loop {
+        if i >= 1000 { break }
+        big.push("x")
+        i = i + 1
+    }
+    let root = obj([("ok", text("yes")), ("items", many_strings_t(100)), ("big", text(big))])
+    let nodes = execute_json(s, "{ ok items }", root, "", "", Resolvers.new(), .Null, default_limits().with_max_response_nodes(10))
+    assert nodes.contains("\"ok\":\"yes\"")
+    assert nodes.contains("\"items\":null")
+    assert nodes.contains("RESPONSE_TOO_LARGE")
+    assert !nodes.contains("item-99")
+    let bytes = execute_json(s, "{ ok big }", root, "", "", Resolvers.new(), .Null, default_limits().with_max_response_bytes(100))
+    assert bytes.contains("\"ok\":\"yes\"")
+    assert bytes.contains("\"big\":null")
+    assert bytes.contains("RESPONSE_TOO_LARGE")
+}
+
+test "cooperative timeout and step budget stop further resolvers" {
+    let s = Schema.new("Query")
+    s.add(object_type("Query", [field("greeting", "String")]))
+    let root = obj([("greeting", text("hello"))])
+    let q = "{ a: greeting b: greeting c: greeting d: greeting e: greeting }"
+    let timed = execute_json(s, q, root, "", "", Resolvers.new(), .Null, limits(12, 1000).with_timeout_ms(2500).with_clock(clock_advancing_t))
+    assert timed.contains("\"a\":\"hello\"")
+    assert timed.contains("\"e\":null")
+    assert timed.contains("EXECUTION_TIMEOUT")
+    let stepped = execute_json(s, q, root, "", "", Resolvers.new(), .Null, limits(12, 1000).with_max_execution_steps(3))
+    assert stepped.contains("\"a\":\"hello\"")
+    assert stepped.contains("\"e\":null")
+    assert stepped.contains("EXECUTION_BUDGET_EXCEEDED")
+    // A timeout without a clock fails closed instead of running unbounded.
+    let no_clock = execute_json(s, q, root, "", "", Resolvers.new(), .Null, limits(12, 1000).with_timeout_ms(100))
+    assert no_clock.contains("TIMEOUT_CLOCK_REQUIRED")
+    assert !no_clock.contains("\"data\"")
+    let prod_no_clock = execute_json(s, "{ greeting }", root, "", "", Resolvers.new(), .Null, production_limits())
+    assert prod_no_clock.contains("TIMEOUT_CLOCK_REQUIRED")
+    assert !prod_no_clock.contains("\"data\"")
+}
+
+// ---------- G-5: introspection off ----------
+
+test "introspection can be disabled while typename and fields still work" {
+    let s = Schema.new("Query")
+    s.add(object_type("Query", [field("greeting", "String")]))
+    let root = obj([("greeting", text("hello"))])
+    let lim = production_limits_with_clock(clock_const_t)
+    let schema_q = execute_json(s, "{ __schema { queryType { name } } }", root, "", "", Resolvers.new(), .Null, lim)
+    assert schema_q.contains("INTROSPECTION_DISABLED")
+    assert !schema_q.contains("\"data\"")
+    let type_q = execute_json(s, "{ __type(name: \"Query\") { name } }", root, "", "", Resolvers.new(), .Null, lim)
+    assert type_q.contains("INTROSPECTION_DISABLED")
+    assert !type_q.contains("\"data\"")
+    let alias_q = execute_json(s, "{ peek: __schema { queryType { name } } }", root, "", "", Resolvers.new(), .Null, lim)
+    assert alias_q.contains("INTROSPECTION_DISABLED")
+    let frag_q = execute_json(s, "{ ... on __Schema { queryType { name } } }", root, "", "", Resolvers.new(), .Null, lim)
+    assert frag_q.contains("INTROSPECTION_DISABLED")
+    let normal = execute_json(s, "{ __typename greeting }", root, "", "", Resolvers.new(), .Null, lim)
+    assert normal == "{\"data\":{\"__typename\":\"Query\",\"greeting\":\"hello\"}}"
+    // Explicitly disabling on the default preset works the same way.
+    let off = execute_json(s, "{ __schema { queryType { name } } }", root, "", "", Resolvers.new(), .Null, default_limits().with_introspection(false))
+    assert off.contains("INTROSPECTION_DISABLED")
+}
+
+// ---------- G-6: __typename and overlapping fields ----------
+
+test "foreign or missing __typename never resolves another type's fields" {
+    // Interface value naming a type that does not implement it.
+    let post = obj([("__typename", text("Post")), ("id", text("p1")), ("title", text("Hello"))])
+    let root1 = obj([("node", post)])
+    let out1 = execute_json(test_schema(), "{ node(id: \"p1\") { id } }", root1, "", "", Resolvers.new(), .Null, default_limits())
+    assert out1.contains("\"node\":null")
+    assert out1.contains("ABSTRACT_TYPE_RESOLUTION_FAILED")
+    assert !out1.contains("p1")
+    // Interface value naming nothing.
+    let root2 = obj([("node", ana())])
+    let out2 = execute_json(test_schema(), "{ node(id: \"1\") { id } }", root2, "", "", Resolvers.new(), .Null, default_limits())
+    assert out2.contains("\"node\":null")
+    assert out2.contains("ABSTRACT_TYPE_RESOLUTION_FAILED")
+    // Union value naming a non-member and an unknown type.
+    let root3 = obj([("search", .List([obj([("__typename", text("Query")), ("id", text("1"))])]))])
+    let out3 = execute_json(test_schema(), "{ search(text: \"x\") { __typename } }", root3, "", "", Resolvers.new(), .Null, default_limits())
+    assert out3.contains("\"data\":null")
+    assert out3.contains("ABSTRACT_TYPE_RESOLUTION_FAILED")
+    let root4 = obj([("search", .List([obj([("__typename", text("Nope")), ("id", text("1"))])]))])
+    let out4 = execute_json(test_schema(), "{ search(text: \"x\") { __typename } }", root4, "", "", Resolvers.new(), .Null, default_limits())
+    assert out4.contains("\"data\":null")
+    assert out4.contains("ABSTRACT_TYPE_RESOLUTION_FAILED")
+    // Object value naming a different object type, and a non-string name.
+    let r = parse_schema("type User { name: String } type Post { title: String } type Query { viewer: User }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root5 = obj([("viewer", obj([("__typename", text("Post")), ("name", text("Ana")), ("title", text("Hello"))]))])
+    let out5 = execute_json(s, "{ viewer { name } }", root5, "", "", Resolvers.new(), .Null, default_limits())
+    assert out5.contains("\"viewer\":null")
+    assert out5.contains("ABSTRACT_TYPE_RESOLUTION_FAILED")
+    assert !out5.contains("Ana")
+    let root6 = obj([("viewer", obj([("__typename", int(3)), ("name", text("Ana"))]))])
+    let out6 = execute_json(s, "{ viewer { name } }", root6, "", "", Resolvers.new(), .Null, default_limits())
+    assert out6.contains("\"viewer\":null")
+    assert out6.contains("ABSTRACT_TYPE_RESOLUTION_FAILED")
+    // Naming its own type is fine.
+    let root7 = obj([("viewer", obj([("__typename", text("User")), ("name", text("Ana"))]))])
+    let out7 = execute_json(s, "{ viewer { name } }", root7, "", "", Resolvers.new(), .Null, default_limits())
+    assert out7 == "{\"data\":{\"viewer\":{\"name\":\"Ana\"}}}"
+}
+
+test "overlapping fields must agree on name, arguments, and directives" {
+    let args = run("{ a: user(id: \"1\") { name } a: user(id: \"2\") { name } }")
+    assert args.contains("fields conflict on response key 'a'")
+    assert !args.contains("\"data\"")
+    let names = run("{ x: greeting x: boom }")
+    assert names.contains("fields conflict on response key 'x'")
+    assert !names.contains("\"data\"")
+    let dirs = run("{ greeting @skip(if: true) greeting }")
+    assert dirs.contains("fields conflict on response key 'greeting'")
+    assert !dirs.contains("\"data\"")
+    let nested = run("{ user(id: \"1\") { x: name } user(id: \"1\") { x: role } }")
+    assert nested.contains("fields conflict on response key 'x'")
+    assert !nested.contains("\"data\"")
+    let frags = run("{ user(id: \"1\") { ...A ...B } } fragment A on User { x: name } fragment B on User { x: role }")
+    assert frags.contains("fields conflict on response key 'x'")
+    assert !frags.contains("\"data\"")
+    // Identical fields still merge, and mutually exclusive union
+    // branches may reuse a key for different fields.
+    let merged = run("{ user(id: \"1\") { name name } }")
+    assert merged == "{\"data\":{\"user\":{\"name\":\"Ana\"}}}"
+    let exclusive = run("{ search(text: \"x\") { ... on User { x: name } ... on Post { x: title } } }")
+    assert exclusive.contains("\"x\":\"Ana\"")
+    assert exclusive.contains("\"x\":\"Hello\"")
+}
+
+// ---------- G-7: deep input coercion ----------
+
+test "literal arguments are coerced against declared types" {
+    let bad_name = run("{ greeting(name: 123) }")
+    assert bad_name.contains("BAD_USER_INPUT")
+    assert !bad_name.contains("\"data\"")
+    assert !bad_name.contains("hello")
+    assert run("{ user(id: {}) { name } }").contains("BAD_USER_INPUT")
+    assert run("{ user(id: [\"1\"]) { name } }").contains("BAD_USER_INPUT")
+    assert run("{ users { friends(first: \"3\") { name } } }").contains("BAD_USER_INPUT")
+    assert run("{ users(filter: { role: \"ADMIN\" }) { name } }").contains("BAD_USER_INPUT")
+    assert run("{ users(filter: { role: SUPERUSER }) { name } }").contains("BAD_USER_INPUT")
+    assert run("{ users(filter: { bogus: 1 }) { name } }").contains("unknown input field 'bogus'")
+    assert run("{ users(filter: { limit: \"1\" }) { name } }").contains("BAD_USER_INPUT")
+    assert run("{ users(filter: { limit: 1, limit: 2 }) { name } }").contains("duplicate object field 'limit'")
+    assert run("{ greeting(name: \"a\", name: \"b\") }").contains("duplicate argument 'name'")
+    let big_int = execute_json(test_schema(), "{ users { friends(first: 3000000000) { name } } }", obj([("users", .List([budi()]))]), "", "", Resolvers.new(), .Null, limits(12, 4000000000000000000))
+    assert big_int.contains("32-bit")
+    assert !big_int.contains("\"data\"")
+    assert run("{ greeting @skip(if: \"yes\") }").contains("BAD_USER_INPUT")
+    // Valid forms still work, including enum literals and ID integers.
+    assert run("{ user(id: 1) { name } }").contains("\"name\":\"Ana\"")
+    assert run("{ users(filter: { role: ADMIN }) { name } }").contains("\"name\":\"Ana\"")
+}
+
+test "variables are coerced and must fit the position they fill" {
+    let wrong_type = run_vars("query ($$n: Int) { users { friends(first: $$n) { name } } }", "{\"n\": \"3\"}")
+    assert wrong_type.contains("BAD_USER_INPUT")
+    assert !wrong_type.contains("\"data\"")
+    // A provided pagination variable is measured during validation,
+    // so the page-size cap rejects it before variable coercion
+    // reports the 32-bit range; either way it never executes.
+    let out_of_range = run_vars("query ($$n: Int) { users { friends(first: $$n) { name } } }", "{\"n\": 3000000000}")
+    assert out_of_range.contains("PAGINATION_LIMIT_EXCEEDED")
+    assert !out_of_range.contains("\"data\"")
+    let incompatible = run_vars("query ($$id: Int) { user(id: $$id) { name } }", "{\"id\": 1}")
+    assert incompatible.contains("cannot be used for")
+    assert !incompatible.contains("\"data\"")
+    let nullable = run_vars("query ($$id: ID) { user(id: $$id) { name } }", "{\"id\": \"1\"}")
+    assert nullable.contains("cannot be used for")
+    assert !nullable.contains("\"data\"")
+    let skip_flag = run_vars("query ($$flag: Boolean) { greeting @skip(if: $$flag) }", "{\"flag\": true}")
+    assert skip_flag.contains("cannot be used for")
+    let not_object = run_vars("{ greeting }", "[]")
+    assert not_object.contains("BAD_USER_INPUT")
+    assert !not_object.contains("\"data\"")
+    let object_for_id = run_vars("query ($$id: ID!) { user(id: $$id) { name } }", "{\"id\": {\"x\": 1}}")
+    assert object_for_id.contains("BAD_USER_INPUT")
+    assert !object_for_id.contains("\"data\"")
+}
+
+fn resolve_echo_ids_t(parent: Value, args: Value, context: Value) -> Result<Value, str> {
+    let parts = Vec.new<str>()
+    for id in match args.get("ids") { .List(xs) => xs, _ => Vec.new<Value>() } {
+        parts.push(id.as_text())
+    }
+    .Ok(text(std.text.join(parts, ",")))
+}
+
+fn resolve_create_t(parent: Value, args: Value, context: Value) -> Result<Value, str> {
+    let input = args.get("input")
+    .Ok(text("${input.get("name").as_text()}:${input.get("role").as_text()}"))
+}
+
+test "list wrapping, ID normalization, input defaults, and input caps" {
+    let r = parse_schema("enum Role { ADMIN MEMBER } input CreateUser { name: String! role: Role = MEMBER } type Query { echo(ids: [ID!]!): String create(input: CreateUser!): String }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let resolvers = Resolvers.new()
+    resolvers.add("Query", "echo", resolve_echo_ids_t)
+    resolvers.add("Query", "create", resolve_create_t)
+    let root = obj([])
+    assert execute_json(s, "{ echo(ids: 7) }", root, "", "", resolvers, .Null, default_limits()) == "{\"data\":{\"echo\":\"7\"}}"
+    assert execute_json(s, "{ echo(ids: [1, \"2\"]) }", root, "", "", resolvers, .Null, default_limits()) == "{\"data\":{\"echo\":\"1,2\"}}"
+    assert execute_json(s, "query ($$ids: [ID!]!) { echo(ids: $$ids) }", root, "{\"ids\": \"9\"}", "", resolvers, .Null, default_limits()) == "{\"data\":{\"echo\":\"9\"}}"
+    let null_item = execute_json(s, "query ($$ids: [ID!]!) { echo(ids: $$ids) }", root, "{\"ids\": [1, null]}", "", resolvers, .Null, default_limits())
+    assert null_item.contains("BAD_USER_INPUT")
+    assert !null_item.contains("\"data\"")
+    let capped_literal = execute_json(s, "{ echo(ids: [1, 2, 3, 4, 5]) }", root, "", "", resolvers, .Null, default_limits().with_max_input_list(3))
+    assert capped_literal.contains("maximum input list size")
+    assert !capped_literal.contains("\"data\"")
+    let capped_variable = execute_json(s, "query ($$ids: [ID!]!) { echo(ids: $$ids) }", root, "{\"ids\": [1, 2, 3, 4, 5]}", "", resolvers, .Null, default_limits().with_max_input_list(3))
+    assert capped_variable.contains("maximum input list size")
+    assert !capped_variable.contains("\"data\"")
+    // Input-object defaults apply; unknown and missing-required fields fail.
+    assert execute_json(s, "{ create(input: { name: \"Ana\" }) }", root, "", "", resolvers, .Null, default_limits()) == "{\"data\":{\"create\":\"Ana:MEMBER\"}}"
+    let missing = execute_json(s, "query ($$input: CreateUser!) { create(input: $$input) }", root, "{\"input\": {\"role\": \"ADMIN\"}}", "", resolvers, .Null, default_limits())
+    assert missing.contains("missing required input field 'name'")
+    assert !missing.contains("\"data\"")
+    let unknown = execute_json(s, "query ($$input: CreateUser!) { create(input: $$input) }", root, "{\"input\": {\"name\": \"Ana\", \"bogus\": 1}}", "", resolvers, .Null, default_limits())
+    assert unknown.contains("unknown input field 'bogus'")
+    assert !unknown.contains("\"data\"")
+}
+
+test "schema defaults and argument types fail closed" {
+    let r1 = parse_schema("type Query { greeting(name: Int = \"x\"): String }")
+    let s1 = match r1 { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let out1 = execute_json(s1, "{ greeting }", obj([]), "", "", Resolvers.new(), .Null, default_limits())
+    assert out1.contains("BAD_USER_INPUT")
+    assert !out1.contains("\"data\"")
+    let r2 = parse_schema("type User { name: String } type Query { user(filter: User): String }")
+    let s2 = match r2 { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let out2 = execute_json(s2, "{ user }", obj([]), "", "", Resolvers.new(), .Null, default_limits())
+    assert out2.contains("non-input type 'User'")
+    assert !out2.contains("\"data\"")
+    let bad_var_type = run("query ($$u: User) { greeting }")
+    assert bad_var_type.contains("non-input type 'User'")
+}
+
+// ---------- G-8: error masking and production preset ----------
+
+test "production preset masks resolver errors and bounds are non-zero" {
+    let lim = production_limits()
+    assert lim.max_depth == 10
+    assert lim.max_complexity == 500
+    assert lim.max_page_size == 100
+    assert lim.max_response_nodes == 5000
+    assert lim.max_response_bytes == 524288
+    assert lim.max_input_list == 100
+    assert lim.timeout_ms == 2000
+    assert lim.max_execution_steps == 20000
+    assert lim.max_input_bytes == 524288
+    assert lim.max_aliases == 30
+    assert lim.max_directives == 100
+    assert lim.max_batch_size == 5
+    assert !lim.allow_introspection
+    assert lim.mask_errors
+    let dflt = default_limits()
+    assert dflt.allow_introspection
+    assert !dflt.mask_errors
+    assert dflt.max_page_size == 1000
+    assert dflt.max_response_nodes == 10000
+
+    let r = parse_schema("type Query { boom: String greeting: String }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let resolvers = Resolvers.new()
+    resolvers.add("Query", "boom", resolve_boom_t)
+    let root = obj([("greeting", text("hi"))])
+    let masked = execute_json(s, "{ boom greeting }", root, "", "", resolvers, .Null, production_limits_with_clock(clock_const_t))
+    assert masked.contains("\"boom\":null")
+    assert masked.contains("\"greeting\":\"hi\"")
+    assert masked.contains("\"message\":\"internal error\"")
+    assert masked.contains("\"code\":\"FIELD_ERROR\"")
+    assert masked.contains("\"path\":[\"boom\"]")
+    assert !masked.contains("it broke")
+    // Masking is opt-in outside the preset: default limits keep detail.
+    let unmasked = execute_json(s, "{ boom greeting }", root, "", "", resolvers, .Null, default_limits())
+    assert unmasked.contains("it broke")
+    // The preset's weighted complexity bound rejects list blowups.
+    let blowup = execute_json(test_schema(), "{ users { friends(first: 10) { friends(first: 10) { name } } } }", obj([("users", .List([budi()]))]), "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
+    assert blowup.contains("COMPLEXITY_LIMIT_EXCEEDED")
+    assert !blowup.contains("\"data\"")
+}
+
+test "introspection is denied by deny-by-default authz without an explicit allow" {
+    let out = execute_json_with_authz(auth_schema(), "{ __schema { queryType { name } } }", obj([("greeting", text("hi"))]), "", "", Resolvers.new(), obj([("roles", .List([text("ADMIN")]))]), default_limits(), Authz.deny_by_default_with(authz_public_t))
+    assert out.contains("FORBIDDEN")
+    assert !out.contains("queryType")
+}
+
+test "masked errors do not leak resolver-returned values" {
+    let r = parse_schema("enum Role { ADMIN MEMBER } type Query { role: Role strict: String! }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("role", text("SECRET_VALUE")), ("strict", .Null)])
+    let out = execute_json(s, "{ role strict }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
+    assert out.contains("internal error")
+    assert !out.contains("SECRET_VALUE")
+    assert !out.contains("non-nullable")
+}
+
+test "enum variables, defaults, and nested pagination positions" {
+    assert run_vars("query ($$r: Role = ADMIN) { users(filter: { role: $$r }) { name } }", "").contains("\"name\":\"Ana\"")
+    assert run_vars("query ($$r: Role) { users(filter: { role: $$r }) { name } }", "{\"r\": \"MEMBER\"}").contains("\"name\":\"Ana\"")
+    let bad_enum_var = run_vars("query ($$r: Role) { users(filter: { role: $$r }) { name } }", "{\"r\": \"SUPERUSER\"}")
+    assert bad_enum_var.contains("BAD_USER_INPUT")
+    assert !bad_enum_var.contains("\"data\"")
+}
+
+// ---------- differential review: alias/fragment/directive/batch ----------
+
+fn diff_schema() -> Schema {
+    let r = parse_schema("
+        interface Node { id: ID! secret: String }
+        type User implements Node { id: ID! name: String secret: String @auth(role: \"ADMIN\") friends(first: Int = 2): [User!]! }
+        type Post { id: ID! title: String }
+        union SearchResult = User | Post
+        type Query { node: Node user: User search: [SearchResult!]! users(first: Int, limit: Int = 100000): [User!]! greeting: String }
+    ")
+    match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+}
+
+fn diff_root() -> Value {
+    let u = obj([("__typename", text("User")), ("id", text("1")), ("name", text("Ana")), ("secret", text("TOPSECRET")), ("friends", .List(Vec.new<Value>()))])
+    obj([("node", u.clone()), ("user", u.clone()), ("search", .List([u.clone()])), ("users", .List([u.clone()])), ("greeting", text("hello"))])
+}
+
+test "authz concrete field policy cannot be bypassed via interface fragment alias or merge order" {
+    // The @auth lives on User.secret; Node.secret carries none.
+    // Collecting through the interface must not hide it.
+    let via_inline = execute_json(diff_schema(), "{ node { ... on Node { secret } } }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert via_inline.contains("FORBIDDEN")
+    assert !via_inline.contains("TOPSECRET")
+    let via_fragment = execute_json(diff_schema(), "{ node { ...F } } fragment F on Node { s: secret }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert via_fragment.contains("FORBIDDEN")
+    assert !via_fragment.contains("TOPSECRET")
+    let merged_first = execute_json(diff_schema(), "{ user { ... on Node { secret } secret } }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert merged_first.contains("FORBIDDEN")
+    assert !merged_first.contains("TOPSECRET")
+    let merged_second = execute_json(diff_schema(), "{ user { secret ... on Node { secret } } }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert merged_second.contains("FORBIDDEN")
+    assert !merged_second.contains("TOPSECRET")
+    let admin = execute_json(diff_schema(), "{ node { ... on Node { secret } } }", diff_root(), "", "", Resolvers.new(), obj([("roles", .List([text("ADMIN")]))]), default_limits())
+    assert admin.contains("TOPSECRET")
+}
+
+test "authz union type policy applies through the fragment trail" {
+    let s = diff_schema()
+    let i: u64 = 0
+    loop {
+        if i >= s.types.len() { break }
+        if s.types[i].name == "SearchResult" {
+            s.types[i].directives.push(auth_directive("ADMIN"))
+        }
+        i = i + 1
+    }
+    let out = execute_json(s, "{ search { ... on SearchResult { ... on User { name } } } }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert out.contains("FORBIDDEN")
+    assert !out.contains("Ana")
+    let admin = execute_json(s, "{ search { ... on SearchResult { ... on User { name } } } }", diff_root(), "", "", Resolvers.new(), obj([("roles", .List([text("ADMIN")]))]), default_limits())
+    assert admin.contains("Ana")
+}
+
+test "authz denial precedes argument coercion and context identity is strict" {
+    let r = parse_schema("type Query { secret(code: Int!): String @auth(role: \"ADMIN\") open: String @auth scoped: String @auth(scope: \"tokens:read\") }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("secret", text("TOPSECRET")), ("open", text("open-value")), ("scoped", text("scoped-value"))])
+    let denied = execute_json(s, "query ($$c: Int = 1) { secret(code: $$c) }", root, "{\"c\": null}", "", Resolvers.new(), obj([]), default_limits())
+    assert denied.contains("FORBIDDEN")
+    assert !denied.contains("BAD_USER_INPUT")
+    assert !denied.contains("TOPSECRET")
+    let false_user = execute_json(s, "{ open }", root, "", "", Resolvers.new(), obj([("user", boolean(false))]), default_limits())
+    assert false_user.contains("FORBIDDEN")
+    assert !false_user.contains("open-value")
+    let empty_subject = execute_json(s, "{ open }", root, "", "", Resolvers.new(), obj([("subject", text(""))]), default_limits())
+    assert empty_subject.contains("FORBIDDEN")
+    let empty_role = execute_json(s, "{ open }", root, "", "", Resolvers.new(), obj([("roles", .List([text("")]))]), default_limits())
+    assert empty_role.contains("FORBIDDEN")
+    let role_as_scope = execute_json(s, "{ scoped }", root, "", "", Resolvers.new(), obj([("roles", .List([text("tokens:read")]))]), default_limits())
+    assert role_as_scope.contains("FORBIDDEN")
+    assert !role_as_scope.contains("scoped-value")
+    let real_scope = execute_json(s, "{ scoped }", root, "", "", Resolvers.new(), obj([("scopes", .List([text("tokens:read")]))]), default_limits())
+    assert real_scope.contains("scoped-value")
+}
+
+test "pagination multiplier cannot be bypassed by argument shape" {
+    let zero_doc = match parse_document("{ users(first: 0) { friends(first: 100) { name } } }") { .Ok(v) => v, .Err(_) => Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() } }
+    assert operation_weighted_complexity(diff_schema(), zero_doc, zero_doc.operations[0], obj([]), default_limits()) >= 100
+    let float_schema = match parse_schema("type User { name: String } type Query { users(first: Float): [User!]! }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    assert execute_json(float_schema, "{ users(first: 100000.0) { name } }", obj([("users", .List(Vec.new<Value>()))]), "", "", Resolvers.new(), .Null, default_limits()).contains("PAGINATION_LIMIT_EXCEEDED")
+    assert execute_json(float_schema, "{ users(first: -1.5) { name } }", obj([("users", .List(Vec.new<Value>()))]), "", "", Resolvers.new(), .Null, default_limits()).contains("must not be negative")
+    let string_schema = match parse_schema("type User { name: String } type Query { users(first: String): [User!]! }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    assert execute_json(string_schema, "{ users(first: \"100000\") { name } }", obj([("users", .List(Vec.new<Value>()))]), "", "", Resolvers.new(), .Null, default_limits()).contains("PAGINATION_LIMIT_EXCEEDED")
+    let list_schema = match parse_schema("type User { name: String } type Query { users(first: [Int]): [User!]! }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    assert execute_json(list_schema, "{ users(first: [1, 100000]) { name } }", obj([("users", .List(Vec.new<Value>()))]), "", "", Resolvers.new(), .Null, default_limits()).contains("PAGINATION_LIMIT_EXCEEDED")
+    let matrix_schema = match parse_schema("type User { name: String } type Query { matrix: [[User!]!]! }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let matrix_doc = match parse_document("{ matrix { name } }") { .Ok(v) => v, .Err(_) => Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() } }
+    assert operation_weighted_complexity(matrix_schema, matrix_doc, matrix_doc.operations[0], obj([]), default_limits()) >= 101
+}
+
+test "pagination defaults cannot hide behind provided arguments or empty input objects" {
+    let beside = execute_json(diff_schema(), "{ users(first: 1) { name } }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert beside.contains("PAGINATION_LIMIT_EXCEEDED")
+    assert !beside.contains("\"data\"")
+    let input_schema = match parse_schema("input Filter { limit: Int = 100000 } type User { name: String } type Query { users(filter: Filter): [User!]! }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let empty_filter = execute_json(input_schema, "{ users(filter: {}) { name } }", obj([("users", .List(Vec.new<Value>()))]), "", "", Resolvers.new(), .Null, default_limits())
+    assert empty_filter.contains("PAGINATION_LIMIT_EXCEEDED")
+    let default_schema = match parse_schema("input Filter { limit: Int = 100000 } type User { name: String } type Query { users(filter: Filter = {}): [User!]! }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let default_filter = execute_json(default_schema, "{ users { name } }", obj([("users", .List(Vec.new<Value>()))]), "", "", Resolvers.new(), .Null, default_limits())
+    assert default_filter.contains("PAGINATION_LIMIT_EXCEEDED")
+    let ok_schema = match parse_schema("input Filter { limit: Int = 5 } type User { name: String } type Query { users(filter: Filter): [User!]! }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    assert execute_json(ok_schema, "{ users(filter: {}) { name } }", obj([("users", .List([obj([("name", text("Ana"))])]))]), "", "", Resolvers.new(), .Null, default_limits()).contains("Ana")
+    let var_default = execute_json(input_schema, "query ($$f: Filter = {}) { users(filter: $$f) { name } }", obj([("users", .List(Vec.new<Value>()))]), "", "", Resolvers.new(), .Null, default_limits())
+    assert var_default.contains("PAGINATION_LIMIT_EXCEEDED")
+}
+
+test "directive null flag fails closed and directive locations are enforced" {
+    let null_skip = execute_json(diff_schema(), "query ($$hide: Boolean = true) { greeting @skip(if: $$hide) }", diff_root(), "{\"hide\": null}", "", Resolvers.new(), .Null, default_limits())
+    assert !null_skip.contains("hello")
+    assert null_skip.contains("BAD_USER_INPUT")
+    let null_include = execute_json(diff_schema(), "query ($$show: Boolean = true) { greeting @include(if: $$show) }", diff_root(), "{\"show\": null}", "", Resolvers.new(), .Null, default_limits())
+    assert !null_include.contains("hello")
+    assert null_include.contains("BAD_USER_INPUT")
+    let op_skip = execute_json(diff_schema(), "query Q @skip(if: true) { greeting }", diff_root(), "", "Q", Resolvers.new(), .Null, default_limits())
+    assert op_skip.contains("GRAPHQL_VALIDATION_FAILED")
+    assert !op_skip.contains("hello")
+    let frag_skip = execute_json(diff_schema(), "{ user { ...F } } fragment F on User @skip(if: true) { name }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert frag_skip.contains("GRAPHQL_VALIDATION_FAILED")
+    let literal_skip = execute_json(diff_schema(), "{ greeting @skip(if: true) }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert literal_skip == "{\"data\":{}}"
+}
+
+test "alias and directive amplification limits reject before resolvers" {
+    let q = "mutation {"
+    let i: u64 = 0
+    loop {
+        if i >= 100 { break }
+        q.push(" a${i}: rename(id: \"1\", name: \"x\") { id }")
+        i = i + 1
+    }
+    q.push(" }")
+    let aliased = execute_json(test_schema(), q, obj([]), "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
+    assert aliased.contains("ALIAS_LIMIT_EXCEEDED")
+    assert !aliased.contains("\"data\"")
+    let d = "{ greeting"
+    let j: u64 = 0
+    loop {
+        if j >= 150 { break }
+        d.push(" @include(if: true)")
+        j = j + 1
+    }
+    d.push(" }")
+    let directed = execute_json(diff_schema(), d, diff_root(), "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
+    assert directed.contains("DIRECTIVE_LIMIT_EXCEEDED")
+    assert !directed.contains("hello")
+    // A literally skipped alias is charged neither complexity nor
+    // the alias budget.
+    let skipped = execute_json(diff_schema(), "{ a: greeting @skip(if: true) b: greeting }", diff_root(), "", "", Resolvers.new(), .Null, default_limits().with_max_complexity(1).with_max_aliases(1))
+    assert skipped == "{\"data\":{\"b\":\"hello\"}}"
+    // Fragment-spread aliases count per expansion.
+    let frag_alias = execute_json(diff_schema(), "{ user { ...F ...F ...F } } fragment F on User { a: name b: name }", diff_root(), "", "", Resolvers.new(), .Null, default_limits().with_max_aliases(5))
+    assert frag_alias.contains("ALIAS_LIMIT_EXCEEDED")
+}
+
+test "batch aggregate budget rejects the whole batch before any item executes" {
+    let ok_batch = execute_json_batch(diff_schema(), "[{\"query\": \"{ greeting }\"}, {\"query\": \"{ user { name } }\"}]", diff_root(), Resolvers.new(), .Null, default_limits())
+    assert ok_batch == "[{\"data\":{\"greeting\":\"hello\"}},{\"data\":{\"user\":{\"name\":\"Ana\"}}}]"
+    let too_many = "["
+    let i: u64 = 0
+    loop {
+        if i >= 6 { break }
+        if i > 0 { too_many.push(",") }
+        too_many.push("{\"query\": \"{ greeting }\"}")
+        i = i + 1
+    }
+    too_many.push("]")
+    let capped = execute_json_batch(diff_schema(), too_many, diff_root(), Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
+    assert capped.contains("BATCH_LIMIT_EXCEEDED")
+    assert !capped.contains("hello")
+    // Each item fits alone; together they bust the aggregate
+    // complexity budget, so neither executes.
+    let heavy = "[{\"query\": \"{ users(first: 90, limit: 90) { friends(first: 5) { name } } }\"}, {\"query\": \"{ users(first: 90, limit: 90) { friends(first: 5) { name } } }\"}]"
+    let aggregate = execute_json_batch(diff_schema(), heavy, diff_root(), Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
+    assert aggregate.contains("COMPLEXITY_LIMIT_EXCEEDED")
+    assert !aggregate.contains("Ana")
+    let not_array = execute_json_batch(diff_schema(), "{\"query\": \"{ greeting }\"}", diff_root(), Resolvers.new(), .Null, default_limits())
+    assert not_array.contains("BAD_USER_INPUT")
+    assert !not_array.contains("hello")
+    let empty = execute_json_batch(diff_schema(), "[]", diff_root(), Resolvers.new(), .Null, default_limits())
+    assert empty.contains("BAD_USER_INPUT")
+    let extensions = execute_json_batch(diff_schema(), "[{\"extensions\": {\"persistedQuery\": {\"sha256Hash\": \"abc\"}}}]", diff_root(), Resolvers.new(), .Null, default_limits())
+    assert extensions.contains("BAD_USER_INPUT")
+    assert !extensions.contains("hello")
+    let array_vars = execute_json_batch(diff_schema(), "[{\"query\": \"{ greeting }\", \"variables\": [1]}]", diff_root(), Resolvers.new(), .Null, default_limits())
+    assert array_vars.contains("BAD_USER_INPUT")
+    // Aliased mutations split across batch items still share one
+    // alias budget.
+    let mut_batch = "[{\"query\": \"mutation { a: rename(id: \\\"1\\\", name: \\\"x\\\") { id } b: rename(id: \\\"1\\\", name: \\\"x\\\") { id } }\"}, {\"query\": \"mutation { c: rename(id: \\\"1\\\", name: \\\"x\\\") { id } }\"}]"
+    let mut_out = execute_json_batch(test_schema(), mut_batch, obj([]), Resolvers.new(), .Null, default_limits().with_max_aliases(2))
+    assert mut_out.contains("ALIAS_LIMIT_EXCEEDED")
+    assert !mut_out.contains("\"rename\"")
+}
+
+test "persisted queries are an operator allowlist, never client-registered" {
+    let registry = PersistedQueries.new()
+    registry.add("hash-greeting", "{ greeting }")
+    let by_hash = execute_persisted_json(diff_schema(), registry, "hash-greeting", "", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert by_hash == "{\"data\":{\"greeting\":\"hello\"}}"
+    let exact = execute_persisted_json(diff_schema(), registry, "hash-greeting", "{ greeting }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert exact == "{\"data\":{\"greeting\":\"hello\"}}"
+    let mismatch = execute_persisted_json(diff_schema(), registry, "hash-greeting", "{ user { secret } }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert mismatch.contains("PERSISTED_QUERY_MISMATCH")
+    assert !mismatch.contains("TOPSECRET")
+    let unknown = execute_persisted_json(diff_schema(), registry, "attacker-hash", "{ user { secret } }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert unknown.contains("PERSISTED_QUERY_NOT_FOUND")
+    assert !unknown.contains("TOPSECRET")
+    assert registry.len() == 1
+}
+
+test "duplicate json keys and overlong names are rejected" {
+    let dup = execute_json(diff_schema(), "{ greeting }", diff_root(), "{\"x\": 1, \"x\": 2}", "", Resolvers.new(), .Null, default_limits())
+    assert dup.contains("BAD_USER_INPUT")
+    assert !dup.contains("hello")
+    let dup_nested = parse_json("{\"a\": {\"b\": 1, \"b\": 2}}")
+    assert dup_nested is .Err(_)
+    let long_alias = "{ "
+    let i: u64 = 0
+    loop {
+        if i >= 300 { break }
+        long_alias.push("a")
+        i = i + 1
+    }
+    long_alias.push(": greeting }")
+    let rejected = execute_json(diff_schema(), long_alias, diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert rejected.contains("GRAPHQL_PARSE_FAILED")
+    assert !rejected.contains("hello")
+    assert rejected.len() < 1000
+}
+
+fn resolve_big_scalar_t(parent: Value, args: Value, context: Value) -> Result<Value, str> {
+    let s = ""
+    let i: u64 = 0
+    loop {
+        if i >= 600000 { break }
+        s.push("x")
+        i = i + 1
+    }
+    .Ok(obj([("blob", text(s))]))
+}
+
+test "custom scalar bytes count against response and input byte caps" {
+    let s = match parse_schema("scalar JSON type Query { data: JSON echo(value: JSON): String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let resolvers = Resolvers.new()
+    resolvers.add("Query", "data", resolve_big_scalar_t)
+    let out = execute_json(s, "{ data }", obj([]), "", "", resolvers, .Null, production_limits_with_clock(clock_const_t))
+    assert out.contains("RESPONSE_TOO_LARGE")
+    assert out.len() < 10000
+    let big_vars = "{\"blob\": \""
+    let i: u64 = 0
+    loop {
+        if i >= 600000 { break }
+        big_vars.push("x")
+        i = i + 1
+    }
+    big_vars.push("\"}")
+    let input_out = execute_json(s, "query ($$v: JSON) { echo(value: $$v) }", obj([("echo", text("ok"))]), "{\"v\": ${big_vars}}", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
+    assert input_out.contains("BAD_USER_INPUT")
+    assert input_out.contains("maximum input size")
+    assert !input_out.contains("\"echo\":\"ok\"")
+}
+
+test "masked production errors do not leak through authz or input paths" {
+    let out = execute_json(diff_schema(), "{ node { ... on Node { secret } } greeting }", diff_root(), "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
+    assert out.contains("FORBIDDEN")
+    assert out.contains("\"greeting\":\"hello\"")
+    assert !out.contains("TOPSECRET")
+    let bad_input = execute_json(diff_schema(), "{ users(first: \"TOPSECRET\", limit: 1) { name } }", diff_root(), "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
+    assert bad_input.contains("BAD_USER_INPUT")
+    assert !bad_input.contains("TOPSECRET")
+}
+
+// ---------- differential r3: batch/persisted/directive/pagination/union/introspection/masking/depth/variable-default ----------
+
+test "r3 transitive interface authz cannot be bypassed via concrete or union" {
+    let r = parse_schema("interface Named { secret: String @auth(role: \"ADMIN\") } interface Node implements Named { id: ID! secret: String } type User implements Node { id: ID! name: String secret: String } type Post { id: ID! } union SearchResult = User | Post type Query { user: User node: Node search: [SearchResult!]! }")
+    assert r is .Ok(_)
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let u = obj([("__typename", text("User")), ("id", text("1")), ("name", text("Ana")), ("secret", text("TOPSECRET"))])
+    let root = obj([("user", u.clone()), ("node", u.clone()), ("search", .List([u.clone()]))])
+    let direct = execute_json(s, "{ user { secret } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert direct.contains("FORBIDDEN")
+    assert !direct.contains("TOPSECRET")
+    let via_named = execute_json(s, "{ node { ... on Named { secret } } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert via_named.contains("FORBIDDEN")
+    assert !via_named.contains("TOPSECRET")
+    let via_union = execute_json(s, "{ search { ... on User { secret } } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert via_union.contains("FORBIDDEN")
+    assert !via_union.contains("TOPSECRET")
+    let admin = execute_json(s, "{ user { secret } }", root, "", "", Resolvers.new(), obj([("roles", .List([text("ADMIN")]))]), default_limits())
+    assert admin.contains("TOPSECRET")
+}
+
+test "r3 pagination pageLimit and maxResults names are capped like first" {
+    let r = parse_schema("input Page { max_results: Int } type User { name: String } type Query { users(pageLimit: Int, page: Page): [User!]! }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("users", .List([obj([("name", text("Ana"))])]))])
+    let direct = execute_json(s, "{ users(pageLimit: 100000) { name } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert direct.contains("PAGINATION_LIMIT_EXCEEDED")
+    assert !direct.contains("Ana")
+    let nested = execute_json(s, "{ users(page: {max_results: 100000}) { name } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert nested.contains("PAGINATION_LIMIT_EXCEEDED")
+    assert !nested.contains("Ana")
+    let ok = execute_json(s, "{ users(pageLimit: 1) { name } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert ok.contains("Ana")
+}
+
+test "r3 skipped selections charge directives but not pagination or complexity" {
+    // Field, spread, and inline forms of the same skipped subtree
+    // behave the same: no pagination error, no complexity.
+    let via_field = execute_json(diff_schema(), "{ users(first: 100000) @skip(if: true) { name } greeting }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert via_field == "{\"data\":{\"greeting\":\"hello\"}}"
+    let via_spread = execute_json(diff_schema(), "{ ...F @skip(if: true) greeting } fragment F on Query { users(first: 100000, limit: 1) { name } }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert via_spread == "{\"data\":{\"greeting\":\"hello\"}}"
+    let via_inline = execute_json(diff_schema(), "{ ... on Query @skip(if: true) { users(first: 100000, limit: 1) { name } } greeting }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert via_inline == "{\"data\":{\"greeting\":\"hello\"}}"
+    // A fragment first measured under a skipped spread still reports
+    // its pagination cap when spread again unskipped (memo replay),
+    // even with the complexity limit disabled.
+    let replay = execute_json(diff_schema(), "{ ...F @skip(if: true) ...F } fragment F on Query { users(first: 100000, limit: 1) { name } }", diff_root(), "", "", Resolvers.new(), .Null, default_limits().with_max_complexity(0))
+    assert replay.contains("PAGINATION_LIMIT_EXCEEDED")
+    assert !replay.contains("Ana")
+    // Directives hidden under a skipped field still count.
+    let q = "{ user @skip(if: true) { name"
+    let i: u64 = 0
+    loop {
+        if i >= 20 { break }
+        q.push(" @include(if: true)")
+        i = i + 1
+    }
+    q.push(" } greeting }")
+    let hidden = execute_json(diff_schema(), q, diff_root(), "", "", Resolvers.new(), .Null, default_limits().with_max_directives(10))
+    assert hidden.contains("DIRECTIVE_LIMIT_EXCEEDED")
+    assert !hidden.contains("hello")
+    // Repeated @skip on one selection is a validation error.
+    let repeated = execute_json(diff_schema(), "{ greeting @skip(if: true) @skip(if: false) }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert repeated.contains("GRAPHQL_VALIDATION_FAILED")
+    assert repeated.contains("must not be repeated")
+    assert !repeated.contains("hello")
+}
+
+test "r3 variable defaults are charged only when they will be used" {
+    // Overridden huge default: the provided page size is what counts.
+    let overridden = execute_json(diff_schema(), "query ($$n: Int = 100000) { users(first: $$n, limit: 1) { name } }", diff_root(), "{\"n\":1}", "", Resolvers.new(), .Null, default_limits())
+    assert overridden.contains("Ana")
+    assert !overridden.contains("PAGINATION_LIMIT_EXCEEDED")
+    // Absent variable: the default is charged.
+    let absent = execute_json(diff_schema(), "query ($$n: Int = 100000) { users(first: $$n, limit: 1) { name } }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert absent.contains("PAGINATION_LIMIT_EXCEEDED")
+    assert !absent.contains("Ana")
+    // Default-skipped selection is not charged; providing the flag
+    // as false charges it again.
+    let default_skipped = execute_json(diff_schema(), "query ($$hide: Boolean = true) { users(first: 100000, limit: 1) @skip(if: $$hide) { name } greeting }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert default_skipped == "{\"data\":{\"greeting\":\"hello\"}}"
+    let provided_shown = execute_json(diff_schema(), "query ($$hide: Boolean = true) { users(first: 100000, limit: 1) @skip(if: $$hide) { name } greeting }", diff_root(), "{\"hide\":false}", "", Resolvers.new(), .Null, default_limits())
+    assert provided_shown.contains("PAGINATION_LIMIT_EXCEEDED")
+    // Error messages name the variable, not a template placeholder.
+    let bad_var = execute_json(diff_schema(), "query ($$n: Int) { greeting }", diff_root(), "", "", Resolvers.new(), .Null, default_limits())
+    assert bad_var.contains("variable '$$n' is defined but never used")
+}
+
+test "r3 batch cumulative bytes steps nodes and input share one budget" {
+    let r = parse_schema("type Query { greeting: String echo(v: String): String }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("greeting", text("hello")), ("echo", text("ok"))])
+    let single = execute_json(s, "{ greeting }", root, "", "", Resolvers.new(), .Null, default_limits())
+    // Exactly at the cumulative cap, the next item does not execute.
+    let exact = execute_json_batch(s, "[{\"query\":\"{ greeting }\"},{\"query\":\"{ greeting }\"}]", root, Resolvers.new(), .Null, default_limits().with_max_response_bytes(single.len()))
+    assert exact.contains("RESPONSE_TOO_LARGE")
+    assert exact.len() < single.len() * 2 + 200
+    assert exact.contains("hello")
+    // Steps and response nodes carry over between items.
+    let steps = execute_json_batch(s, "[{\"query\":\"{ greeting }\"},{\"query\":\"{ greeting }\"}]", root, Resolvers.new(), .Null, default_limits().with_max_execution_steps(3))
+    assert steps.contains("EXECUTION_BUDGET_EXCEEDED")
+    let nodes = execute_json_batch(s, "[{\"query\":\"{ greeting }\"},{\"query\":\"{ greeting }\"}]", root, Resolvers.new(), .Null, default_limits().with_max_response_nodes(1))
+    assert nodes.contains("RESPONSE_TOO_LARGE")
+    // Input bytes split across batch items share the input cap.
+    let big = ""
+    let i: u64 = 0
+    loop {
+        if i >= 600 { break }
+        big.push("x")
+        i = i + 1
+    }
+    let batch_big = "[{\"query\":\"query ($$v: String) { echo(v: $$v) }\",\"variables\":{\"v\":\"${big}\"}},{\"query\":\"query ($$v: String) { echo(v: $$v) }\",\"variables\":{\"v\":\"${big}\"}}]"
+    let input_batch = execute_json_batch(s, batch_big, root, Resolvers.new(), .Null, default_limits().with_max_input_bytes(1000))
+    assert input_batch.contains("maximum input size")
+    // And across variables of one operation.
+    let split_vars = execute_json(s, "query ($$a: String, $$b: String) { x: echo(v: $$a) y: echo(v: $$b) }", root, "{\"a\":\"${big}\",\"b\":\"${big}\"}", "", Resolvers.new(), .Null, default_limits().with_max_input_bytes(1000))
+    assert split_vars.contains("maximum input size")
+    assert !split_vars.contains("\"x\":\"ok\"")
+}
+
+test "r3 batch mixed valid and invalid items answer per item" {
+    // A parse-invalid sibling does not veto the valid item.
+    let mixed_parse = execute_json_batch(diff_schema(), "[{\"query\":\"{ greeting }\"},{\"query\":\"{ nope\"}]", diff_root(), Resolvers.new(), .Null, default_limits())
+    assert mixed_parse.contains("\"greeting\":\"hello\"")
+    assert mixed_parse.contains("GRAPHQL_PARSE_FAILED")
+    // Neither does an item whose variables cannot coerce / whose
+    // pagination variable is mistyped: it charges no aggregate
+    // budget because it executes nothing.
+    let mixed_shape = execute_json_batch(diff_schema(), "[{\"query\":\"query ($$n: String) { users(first: $$n, limit: 1) { name } }\",\"variables\":{\"n\":\"100000\"}},{\"query\":\"{ greeting }\"}]", diff_root(), Resolvers.new(), .Null, default_limits())
+    assert mixed_shape.contains("\"greeting\":\"hello\"")
+    assert !mixed_shape.contains("Ana")
+    // Aliases split across items through a variable-flagged fragment
+    // still share the alias budget when the flag includes them.
+    let alias_split = execute_json_batch(diff_schema(), "[{\"query\":\"query ($$show: Boolean!) { ...F @include(if: $$show) } fragment F on Query { a: greeting b: greeting }\",\"variables\":{\"show\":true}},{\"query\":\"{ c: greeting }\"}]", diff_root(), Resolvers.new(), .Null, default_limits().with_max_aliases(2))
+    assert alias_split.contains("ALIAS_LIMIT_EXCEEDED")
+    assert !alias_split.contains("hello")
+}
+
+test "r3 persisted registry conflicts fail closed and add replaces" {
+    let r = parse_schema("type Query { greeting: String } type Mutation { wipe: String }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("greeting", text("hi")), ("wipe", text("WIPED"))])
+    // Conflicting duplicate entries: entry order must not pick.
+    let dup = PersistedQueries { entries: [("h", "{ greeting }"), ("h", "{ wipe }")] }
+    let conflict = execute_persisted_json(s, dup, "h", "", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert conflict.contains("PERSISTED_QUERY_MISMATCH")
+    assert !conflict.contains("WIPED")
+    assert !conflict.contains("\"greeting\"")
+    // Identical duplicates are harmless.
+    let same = PersistedQueries { entries: [("h", "{ greeting }"), ("h", "{ greeting }")] }
+    let ok = execute_persisted_json(s, same, "h", "", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert ok == "{\"data\":{\"greeting\":\"hi\"}}"
+    // add() under an existing hash replaces the registered text
+    // (operator action, documented); hashes are exact and
+    // case-sensitive.
+    let registry = PersistedQueries.new()
+    registry.add("Hash", "{ greeting }")
+    registry.add("Hash", "query A { greeting }")
+    assert registry.len() == 1
+    let replaced = execute_persisted_json(s, registry, "Hash", "", root, "", "A", Resolvers.new(), .Null, default_limits())
+    assert replaced == "{\"data\":{\"greeting\":\"hi\"}}"
+    let wrong_case = execute_persisted_json(s, registry, "hash", "", root, "", "A", Resolvers.new(), .Null, default_limits())
+    assert wrong_case.contains("PERSISTED_QUERY_NOT_FOUND")
+}
+
+test "r3 error envelope is capped under validation and coercion amplification" {
+    // Thousands of unknown fields inside one skipped inline fragment
+    // cannot expand the envelope past the error cap.
+    let q = "{ ... on Query @skip(if: true) {"
+    let i: u64 = 0
+    loop {
+        if i >= 2000 { break }
+        q.push(" nope${i}")
+        i = i + 1
+    }
+    q.push(" } greeting }")
+    let out = execute_json(diff_schema(), q, diff_root(), "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
+    assert out.contains("nope0")
+    assert !out.contains("nope1999")
+    assert out.len() < 30000
+    // Argument/variable coercion errors are charged against the
+    // response byte cap instead of bypassing it.
+    let r = parse_schema("input In { a: Int! b: Int! } type Query { f(v: [In!]): String }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let items = ""
+    let j: u64 = 0
+    loop {
+        if j >= 100 { break }
+        if j > 0 { items.push(",") }
+        items.push("{\"a\":\"x\",\"b\":\"y\"}")
+        j = j + 1
+    }
+    let coerced = execute_json(s, "query ($$v: [In!]) { f(v: $$v) }", obj([("f", text("ok"))]), "{\"v\":[${items}]}", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t).with_max_response_bytes(2000))
+    assert coerced.contains("BAD_USER_INPUT")
+    assert coerced.len() < 30000
+    assert !coerced.contains("\"f\":\"ok\"")
+}
+
+test "r3 introspection hides deprecated members unless asked" {
+    let r = parse_schema("type Query { greeting: String old: String @deprecated(reason: \"gone\") search(term: String @deprecated(reason: \"use q\"), q: String): String }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("greeting", text("hi")), ("old", text("x")), ("search", text("y"))])
+    let hidden = execute_json(s, "{ __type(name: \"Query\") { fields { name } } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert hidden.contains("\"name\":\"greeting\"")
+    assert !hidden.contains("\"name\":\"old\"")
+    let shown = execute_json(s, "{ __type(name: \"Query\") { fields(includeDeprecated: true) { name } } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert shown.contains("\"name\":\"old\"")
+    let args_hidden = execute_json(s, "{ __type(name: \"Query\") { fields { name args { name } } } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert !args_hidden.contains("\"name\":\"term\"")
+    assert args_hidden.contains("\"name\":\"q\"")
+}
+
+test "r3 fragment cycle variants fail closed without directive saturation" {
+    let r = parse_schema("type User { name: String friend: User } type Query { user: User greeting: String }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("user", obj([("name", text("Ana"))])), ("greeting", text("hi"))])
+    let skipped_cycle = execute_json(s, "{ user { ...A @skip(if: true) name } } fragment A on User { friend { ...A } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert skipped_cycle.contains("fragment cycle")
+    assert !skipped_cycle.contains("DIRECTIVE_LIMIT_EXCEEDED")
+    assert !skipped_cycle.contains("Ana")
+    let mutual = execute_json(s, "{ user { ...A } } fragment A on User { friend { ...B } } fragment B on User { friend { ...A } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert mutual.contains("fragment cycle")
+    assert !mutual.contains("Ana")
+}
+
+// ---------- differential review r4 ----------
+
+fn r4_deny_hook(context: Value, type_name: str, field_name: str, args: Value) -> bool { false }
+fn r4_allow_hook(context: Value, type_name: str, field_name: str, args: Value) -> bool { true }
+fn r4_deep_resolver(parent: Value, args: Value, context: Value) -> Result<Value, str> {
+    let v = text("leaf")
+    let i: u64 = 0
+    loop {
+        if i >= 200 { break }
+        v = .List([v.clone()])
+        i = i + 1
+    }
+    .Ok(v)
+}
+fn r4_utf8_resolver(parent: Value, args: Value, context: Value) -> Result<Value, str> {
+    let msg = ""
+    let i: u64 = 0
+    loop {
+        if i >= 511 { break }
+        msg.push("a")
+        i = i + 1
+    }
+    msg.push("é")
+    msg.push("tail-tail-tail")
+    .Err(msg)
+}
+
+test "r4 diamond interface authz and possibleTypes list objects only" {
+    let r = parse_schema("interface Named { secret: String @auth(role: \"ADMIN\") } interface Left implements Named { secret: String } interface Right implements Named { secret: String } type User implements Left & Right { name: String secret: String } type Query { user: User named: Named }")
+    assert r is .Ok(_)
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let u = obj([("__typename", text("User")), ("name", text("Ana")), ("secret", text("TOPSECRET"))])
+    let root = obj([("user", u.clone()), ("named", u.clone())])
+    let direct = execute_json(s, "{ user { secret } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert direct.contains("FORBIDDEN")
+    assert !direct.contains("TOPSECRET")
+    let via_left = execute_json(s, "{ named { ... on Left { secret } } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert via_left.contains("FORBIDDEN")
+    assert !via_left.contains("TOPSECRET")
+    // possibleTypes: sub-interfaces are not possible concrete types.
+    let possible = execute_json(s, "{ __type(name: \"Named\") { possibleTypes { name kind } } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert possible.contains("\"name\":\"User\",\"kind\":\"OBJECT\"")
+    assert !possible.contains("\"kind\":\"INTERFACE\"")
+    // interfaces lists the transitive closure.
+    let ifaces = execute_json(s, "{ __type(name: \"User\") { interfaces { name } } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert ifaces.contains("\"name\":\"Named\"")
+    assert ifaces.contains("\"name\":\"Left\"")
+}
+
+test "r4 abstract or reserved schema shapes fail closed" {
+    // An interface query root would execute with the interface as
+    // the concrete type, so User.secret @auth was never gathered.
+    let root_iface = match parse_schema("schema { query: Node } interface Node { secret: String } type User implements Node { secret: String @auth(role: \"ADMIN\") }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let out = execute_json(root_iface, "{ secret }", obj([("__typename", text("User")), ("secret", text("TOPSECRET"))]), "", "", Resolvers.new(), .Null, default_limits())
+    assert out.contains("must be an object type")
+    assert !out.contains("TOPSECRET")
+    // Redefining a built-in scalar shadowed it everywhere,
+    // including breaking __type(name:) itself.
+    let shadow = match parse_schema("type String { x: Int } type Query { name: String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let shadow_out = execute_json(shadow, "{ name { x } }", obj([("name", obj([("x", int(7))]))]), "", "", Resolvers.new(), .Null, default_limits())
+    assert shadow_out.contains("reserved name")
+    assert !shadow_out.contains("\"x\":7")
+    let reserved = match parse_schema("type __Type { x: Int } type Query { greeting: String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    assert execute_json(reserved, "{ greeting }", obj([("greeting", text("hi"))]), "", "", Resolvers.new(), .Null, default_limits()).contains("reserved name")
+    // Enum values that can never be written as literals.
+    let enum_reserved = match parse_schema("enum Role { true ADMIN } type Query { f(r: Role): String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    assert execute_json(enum_reserved, "{ f(r: ADMIN) }", obj([("f", text("ok"))]), "", "", Resolvers.new(), .Null, default_limits()).contains("reserved value")
+    // Union members must be defined object types, listed once.
+    let bad_union = match parse_schema("interface Node { id: ID } type User implements Node { id: ID } union U = User | Node | Missing type Query { search: U greeting: String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let union_out = execute_json(bad_union, "{ greeting }", obj([("greeting", text("hi"))]), "", "", Resolvers.new(), .Null, default_limits())
+    assert union_out.contains("must be an object type")
+    assert union_out.contains("not a defined type")
+    assert !union_out.contains("\"greeting\":\"hi\"")
+    // possibleTypes never lists the invalid members either.
+    let possible = execute_json(bad_union, "{ __type(name: \"U\") { possibleTypes { name kind } } }", obj([]), "", "", Resolvers.new(), .Null, default_limits())
+    assert !possible.contains("\"kind\":\"INTERFACE\"")
+}
+
+test "r4 interface compliance is enforced transitively" {
+    // Missing interface field: queries reached it through the
+    // closure while introspection fields omitted it.
+    let missing = match parse_schema("interface Node { id: ID! secret: String } type User implements Node { name: String } type Query { user: User }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let out = execute_json(missing, "{ user { id } }", obj([("user", obj([("id", text("1"))]))]), "", "", Resolvers.new(), .Null, default_limits())
+    assert out.contains("does not declare field 'id'")
+    assert !out.contains("\"id\":\"1\"")
+    // Differing argument defaults made merged execution depend on
+    // occurrence order (first=100000 vs first=2).
+    let defaults = match parse_schema("interface Named { items(first: Int = 100000): [String!]! } type User implements Named { items(first: Int = 2): [String!]! } type Query { user: User }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let dout = execute_json(defaults, "{ user { items } }", obj([("user", obj([]))]), "", "", Resolvers.new(), .Null, default_limits().with_max_page_size(0).with_max_complexity(0))
+    assert dout.contains("same default")
+    assert !dout.contains("\"data\"")
+    // Incompatible field type and extra required argument.
+    let bad_type = match parse_schema("interface Named { secret: String } type User implements Named { secret: Int } type Query { user: User }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    assert execute_json(bad_type, "{ user { secret } }", obj([("user", obj([("secret", int(1))]))]), "", "", Resolvers.new(), .Null, default_limits()).contains("does not satisfy")
+    let extra_arg = match parse_schema("interface Named { secret: String } type User implements Named { secret(code: Int!): String } type Query { user: User }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    assert execute_json(extra_arg, "{ user { secret(code: 1) } }", obj([("user", obj([("secret", text("S"))]))]), "", "", Resolvers.new(), .Null, default_limits()).contains("adds required argument")
+    // Non-null tightening and identical defaults stay valid.
+    let ok = match parse_schema("interface Named { secret: String items(first: Int = 2): [String!]! } type User implements Named { secret: String! items(first: Int = 2): [String!]! } type Query { user: User }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let ok_out = execute_json(ok, "{ user { secret items } }", obj([("user", obj([("secret", text("S")), ("items", .List([text("a")]))]))]), "", "", Resolvers.new(), .Null, default_limits())
+    assert ok_out.contains("\"secret\":\"S\"")
+}
+
+test "r4 lone surrogates are rejected instead of vanishing" {
+    // "ADMIN\uD800" used to coerce to the enum value ADMIN and
+    // __type(name: "User\uD800") resolved to User.
+    let r = parse_schema("enum Role { ADMIN MEMBER } type User { name: String } type Query { f(r: Role): String user: User }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("f", text("ok")), ("user", obj([("name", text("Ana"))]))])
+    let enum_out = execute_json(s, "query ($$v: Role) { f(r: $$v) }", root, "{\"v\": \"ADMIN\\uD800\"}", "", Resolvers.new(), .Null, default_limits())
+    assert enum_out.contains("BAD_USER_INPUT")
+    assert !enum_out.contains("\"f\":\"ok\"")
+    let type_out = execute_json(s, "{ __type(name: \"User\\uD800\") { name } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert type_out.contains("GRAPHQL_PARSE_FAILED")
+    assert !type_out.contains("\"name\":\"User\"")
+    let low = execute_json(s, "{ __type(name: \"User\\uDC00\") { name } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert low.contains("GRAPHQL_PARSE_FAILED")
+    // A valid surrogate pair still works.
+    let pair = execute_json(s, "{ __type(name: \"\\uD83D\\uDE00\") { name } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert pair == "{\"data\":{\"__type\":null}}"
+}
+
+test "r4 parser work is linear in document size" {
+    // 20k fields in one selection set: position tracking used to
+    // rescan the document per field (seconds before the complexity
+    // limit could reject); argument/variable/object duplicate
+    // scans were quadratic too. Caps now reject in the parser.
+    let many_args = "{ f("
+    let i: u64 = 0
+    loop {
+        if i >= 20000 { break }
+        if i > 0 { many_args.push(",") }
+        many_args.push("a${i}:1")
+        i = i + 1
+    }
+    many_args.push(") }")
+    assert parse_document(many_args) is .Err(_)
+    let many_vars = "query ("
+    let j: u64 = 0
+    loop {
+        if j >= 20000 { break }
+        if j > 0 { many_vars.push(",") }
+        many_vars.push("$$v${j}:Int")
+        j = j + 1
+    }
+    many_vars.push(") { greeting }")
+    assert parse_document(many_vars) is .Err(_)
+    let many_fields = "{ f(inp:{"
+    let k: u64 = 0
+    loop {
+        if k >= 20000 { break }
+        if k > 0 { many_fields.push(",") }
+        many_fields.push("a${k}:1")
+        k = k + 1
+    }
+    many_fields.push("}) }")
+    assert parse_document(many_fields) is .Err(_)
+    // JSON duplicate keys are still rejected, by sorting.
+    let dup_json = "{\"a\":1,\"b\":2,\"a\":3}"
+    assert parse_json(dup_json) is .Err(_)
+    let many_keys = "{"
+    let m: u64 = 0
+    loop {
+        if m >= 20000 { break }
+        if m > 0 { many_keys.push(",") }
+        many_keys.push("\"k${m}\":1")
+        m = m + 1
+    }
+    many_keys.push("}")
+    assert parse_json(many_keys) is .Ok(_)
+    // A large selection set is rejected by complexity, not by
+    // quadratic parsing.
+    let many_sel = "{"
+    let n: u64 = 0
+    loop {
+        if n >= 20000 { break }
+        many_sel.push(" greeting")
+        n = n + 1
+    }
+    many_sel.push(" }")
+    let s = match parse_schema("type Query { greeting: String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let out = execute_json(s, many_sel, obj([("greeting", text("hi"))]), "", "", Resolvers.new(), .Null, default_limits())
+    assert out.contains("COMPLEXITY_LIMIT_EXCEEDED")
+}
+
+test "r4 scalar list fields charge their multiplier" {
+    let s = match parse_schema("type User { name: String } type Query { tags(first: Int): [String!]! matrix: [[String!]!]! users(first: Int): [User!]! }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let empty_doc = Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() }
+    let tags = match parse_document("{ tags(first: 100) }") { .Ok(v) => v, .Err(_) => empty_doc.clone() }
+    assert operation_weighted_complexity(s, tags, tags.operations[0], obj([]), default_limits()) == 101
+    let matrix = match parse_document("{ matrix }") { .Ok(v) => v, .Err(_) => empty_doc.clone() }
+    assert operation_weighted_complexity(s, matrix, matrix.operations[0], obj([]), default_limits()) == 101
+    let users = match parse_document("{ users(first: 100) { name } }") { .Ok(v) => v, .Err(_) => empty_doc.clone() }
+    assert operation_weighted_complexity(s, users, users.operations[0], obj([]), default_limits()) == 101
+}
+
+test "r4 custom scalar values must be finite and bounded" {
+    let s = match parse_schema("scalar Any type Query { f(any: Any): String g: Any }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("f", text("ok"))])
+    let inf_lit = execute_json(s, "{ f(any: 1e999) }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert inf_lit.contains("finite")
+    assert !inf_lit.contains("\"f\":\"ok\"")
+    let inf_var = execute_json(s, "query ($$v: Any) { f(any: $$v) }", root, "{\"v\": 1e999}", "", Resolvers.new(), .Null, default_limits())
+    assert inf_var.contains("finite")
+    assert !inf_var.contains("\"f\":\"ok\"")
+    // A resolver returning a deeply nested custom scalar is a
+    // coercion error, not an unbounded serializer recursion.
+    let res = Resolvers.new()
+    res.add("Query", "g", r4_deep_resolver)
+    let deep = execute_json(s, "{ g }", root, "", "", res, .Null, default_limits())
+    assert deep.contains("SCALAR_COERCION_FAILED")
+    assert !deep.contains("leaf")
+}
+
+test "r4 error message truncation respects utf8 boundaries" {
+    // Byte-512 slicing inside a multi-byte character trapped.
+    let s = match parse_schema("type Query { f: String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let res = Resolvers.new()
+    res.add("Query", "f", r4_utf8_resolver)
+    let out = execute_json(s, "{ f }", obj([]), "", "", res, .Null, default_limits())
+    assert out.contains("FIELD_ERROR")
+    assert out.contains("a...")
+    assert out.len() < 800
+}
+
+test "r4 authz hook denial precedes argument coercion errors" {
+    let s = match parse_schema("type Query { secret(code: Int!): String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("secret", text("TOPSECRET"))])
+    let denied = execute_json_with_authz(s, "query ($$c: Int = 1) { secret(code: $$c) }", root, "{\"c\": null}", "", Resolvers.new(), .Null, default_limits(), Authz.hook(r4_deny_hook))
+    assert denied.contains("FORBIDDEN")
+    assert !denied.contains("BAD_USER_INPUT")
+    assert !denied.contains("TOPSECRET")
+    // An allowing hook still sees the coercion error reported.
+    let allowed = execute_json_with_authz(s, "query ($$c: Int = 1) { secret(code: $$c) }", root, "{\"c\": null}", "", Resolvers.new(), .Null, default_limits(), Authz.hook(r4_allow_hook))
+    assert allowed.contains("BAD_USER_INPUT")
+    assert !allowed.contains("TOPSECRET")
+}
+
+test "r4 introspection defaultValue is a graphql literal" {
+    let s = match parse_schema("enum Role { ADMIN MEMBER } input In { a: Int = 3 r: Role = MEMBER } type Query { f(r: Role = ADMIN, inp: In = {a: 1, r: ADMIN}, s: String = \"x\", ids: [ID!] = [1, \"two\"]): String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let out = execute_json(s, "{ __type(name: \"Query\") { fields { args { name defaultValue } } } }", obj([]), "", "", Resolvers.new(), .Null, default_limits())
+    assert out.contains("\"defaultValue\":\"ADMIN\"")
+    assert out.contains("\"defaultValue\":\"{a: 1, r: ADMIN}\"")
+    assert out.contains("\"defaultValue\":\"\\\"x\\\"\"")
+    assert out.contains("\"defaultValue\":\"[1, \\\"two\\\"]\"")
+}
+
+test "r4 coercion merge and directive location locks" {
+    let s = match parse_schema("enum Role { ADMIN MEMBER } input In { a: Int b: Int } type Query { f(ids: [ID!], r: Role, n: Int, x: Float, id: ID, inp: In, z: Float): String greeting: String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("f", text("ok")), ("greeting", text("hi"))])
+    // List singleton wrapping, ID int normalization.
+    assert execute_json(s, "{ f(ids: 5) }", root, "", "", Resolvers.new(), .Null, default_limits()).contains("\"f\":\"ok\"")
+    assert execute_json(s, "query ($$v: [ID!]) { f(ids: $$v) }", root, "{\"v\": 5}", "", Resolvers.new(), .Null, default_limits()).contains("\"f\":\"ok\"")
+    assert execute_json(s, "{ f(id: 42) }", root, "", "", Resolvers.new(), .Null, default_limits()).contains("\"f\":\"ok\"")
+    // Enum case, string enum literal, Int overflow, NaN/Infinity
+    // names, ID float: all rejected.
+    assert execute_json(s, "query ($$v: Role) { f(r: $$v) }", root, "{\"v\": \"admin\"}", "", Resolvers.new(), .Null, default_limits()).contains("BAD_USER_INPUT")
+    assert execute_json(s, "{ f(r: \"ADMIN\") }", root, "", "", Resolvers.new(), .Null, default_limits()).contains("BAD_USER_INPUT")
+    assert execute_json(s, "{ f(n: 2147483648) }", root, "", "", Resolvers.new(), .Null, default_limits()).contains("32-bit")
+    assert execute_json(s, "{ f(x: NaN) }", root, "", "", Resolvers.new(), .Null, default_limits()).contains("BAD_USER_INPUT")
+    assert execute_json(s, "{ f(x: Infinity) }", root, "", "", Resolvers.new(), .Null, default_limits()).contains("BAD_USER_INPUT")
+    assert execute_json(s, "query ($$v: ID) { f(id: $$v) }", root, "{\"v\": 1.0}", "", Resolvers.new(), .Null, default_limits()).contains("BAD_USER_INPUT")
+    // Argument and input-object order do not affect merging;
+    // Int vs Float literal for one response key conflicts.
+    assert execute_json(s, "{ f(inp: {a: 1, b: 2}) f(inp: {b: 2, a: 1}) }", root, "", "", Resolvers.new(), .Null, default_limits()).contains("\"f\":\"ok\"")
+    assert execute_json(s, "{ f(z: 1) f(z: 1.0) }", root, "", "", Resolvers.new(), .Null, default_limits()).contains("fields conflict")
+    // Directive locations: operation and fragment definition.
+    assert execute_json(s, "query @skip(if: true) { greeting }", root, "", "", Resolvers.new(), .Null, default_limits()).contains("GRAPHQL_VALIDATION_FAILED")
+    assert execute_json(s, "{ ...F } fragment F on Query @skip(if: true) { greeting }", root, "", "", Resolvers.new(), .Null, default_limits()).contains("FRAGMENT_DEFINITION")
+    // __type name matching is exact.
+    assert execute_json(s, "{ __type(name: \"query\") { name } }", root, "", "", Resolvers.new(), .Null, default_limits()) == "{\"data\":{\"__type\":null}}"
+    assert execute_json(s, "{ __type(name: \"Query \") { name } }", root, "", "", Resolvers.new(), .Null, default_limits()) == "{\"data\":{\"__type\":null}}"
+}
+
+test "r4 union member authz root authz persisted and error cap locks" {
+    // Type-level @auth on a union member, reached by fragment.
+    let s = match parse_schema("type Secret @auth(role: \"ADMIN\") { name: String } type Public { name: String } union U = Secret | Public type Query { search: [U!]! } type Mutation @auth(role: \"ADMIN\") { wipe: String } type Subscription @auth(role: \"ADMIN\") { tick: String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("search", .List([obj([("__typename", text("Secret")), ("name", text("TOPSECRET"))])])), ("wipe", text("WIPED")), ("tick", text("TICK"))])
+    let via_frag = execute_json(s, "{ search { ...F ... on Secret { ...F } } } fragment F on Secret { name }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert via_frag.contains("FORBIDDEN")
+    assert !via_frag.contains("TOPSECRET")
+    assert execute_json(s, "mutation { wipe }", root, "", "", Resolvers.new(), .Null, default_limits()).contains("FORBIDDEN")
+    assert execute_json(s, "subscription { tick }", root, "", "", Resolvers.new(), .Null, default_limits()).contains("FORBIDDEN")
+    // Persisted hashes and supplied text are exact.
+    let reg = PersistedQueries.new()
+    reg.add("abc", "{ greeting }")
+    let ps = match parse_schema("type Query { greeting: String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let proot = obj([("greeting", text("hi"))])
+    assert execute_persisted_json(ps, reg, " abc", "", proot, "", "", Resolvers.new(), .Null, default_limits()).contains("PERSISTED_QUERY_NOT_FOUND")
+    assert execute_persisted_json(ps, reg, "ABC", "", proot, "", "", Resolvers.new(), .Null, default_limits()).contains("PERSISTED_QUERY_NOT_FOUND")
+    assert execute_persisted_json(ps, reg, "abc", " { greeting } ", proot, "", "", Resolvers.new(), .Null, default_limits()).contains("PERSISTED_QUERY_MISMATCH")
+    // Error cap boundary: the first 100 errors are kept.
+    let q = "{"
+    let i: u64 = 0
+    loop {
+        if i >= 101 { break }
+        q.push(" nope${i}")
+        i = i + 1
+    }
+    q.push(" }")
+    let capped = execute_json(ps, q, proot, "", "", Resolvers.new(), .Null, default_limits().with_max_complexity(0))
+    assert capped.contains("nope0")
+    assert capped.contains("nope99")
+    assert !capped.contains("nope100")
+    // Inline fragments nested without fields hit the parser cap.
+    let deep = "{ "
+    let j: u64 = 0
+    loop {
+        if j >= 70 { break }
+        deep.push("... on Query { ")
+        j = j + 1
+    }
+    deep.push("greeting ")
+    let k: u64 = 0
+    loop {
+        if k >= 70 { break }
+        deep.push("} ")
+        k = k + 1
+    }
+    deep.push("}")
+    assert execute_json(ps, deep, proot, "", "", Resolvers.new(), .Null, default_limits()).contains("GRAPHQL_PARSE_FAILED")
+}
+
+// ---------- differential r5: unused fragments / batch hard cap / schema cache ----------
+
+test "r5 unused fragments are validated fail closed by default" {
+    let s = match parse_schema("type Query { greeting(name: String): String user: User } type User { name: String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("greeting", text("hi")), ("user", obj([("name", text("Ana"))]))])
+    // Unknown directive, field, type condition, and a self-cycle
+    // inside a fragment the operation never spreads are all
+    // validation errors, not silently carried payloads.
+    let bogus_dir = execute_json(s, "{ greeting } fragment F on Query { greeting @bogus }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert bogus_dir.contains("unknown directive '@bogus'")
+    assert !bogus_dir.contains("\"data\"")
+    let bogus_field = execute_json(s, "{ greeting } fragment F on Query { nope }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert bogus_field.contains("cannot query field 'nope'")
+    assert !bogus_field.contains("\"data\"")
+    let bogus_type = execute_json(s, "{ greeting } fragment F on Nope { greeting }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert bogus_type.contains("fragment 'F' is on unknown type 'Nope'")
+    let cycle = execute_json(s, "{ greeting } fragment F on Query { ...F }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert cycle.contains("fragment cycle detected through 'F'")
+    let bogus_def_dir = execute_json(s, "{ greeting } fragment F on Query @bogus { greeting }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert bogus_def_dir.contains("unknown directive '@bogus'")
+    // A valid unused fragment still passes, including one written
+    // for another operation referencing that operation's variable.
+    let valid_unused = execute_json(s, "query A { greeting } query B($$n: String) { greeting(name: $$n) } fragment F on Query { greeting }", root, "", "A", Resolvers.new(), .Null, default_limits())
+    assert valid_unused == "{\"data\":{\"greeting\":\"hi\"}}"
+    // A variable used only inside an unused fragment is still
+    // unused by the operation.
+    let var_only_unused = execute_json(s, "query ($$v: String) { greeting } fragment F on Query { greeting(name: $$v) }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert var_only_unused.contains("variable '$$v' is defined but never used")
+    // Explicit opt-out restores the legacy carry-along behaviour.
+    let opted_out = execute_json(s, "{ greeting } fragment F on Query { greeting @bogus }", root, "", "", Resolvers.new(), .Null, default_limits().with_validate_unused_fragments(false))
+    assert opted_out == "{\"data\":{\"greeting\":\"hi\"}}"
+    assert default_limits().validate_unused_fragments
+    assert production_limits().validate_unused_fragments
+    assert limits(12, 1000).validate_unused_fragments
+}
+
+test "r5 batch hard cap bounds total serialized array including envelopes" {
+    let s = match parse_schema("type Query { greeting: String big: String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let big = ""
+    let i: u64 = 0
+    loop {
+        if i >= 500 { break }
+        big.push("x")
+        i = i + 1
+    }
+    let root = obj([("greeting", text("hi")), ("big", text(big))])
+    let batch5 = "[{\"query\":\"{ greeting }\"},{\"query\":\"{ greeting }\"},{\"query\":\"{ greeting }\"},{\"query\":\"{ greeting }\"},{\"query\":\"{ greeting }\"}]"
+    // Legacy accounting (no hard cap): envelopes past the
+    // cumulative cap push the total past it, bounded by batch size.
+    let single = execute_json(s, "{ greeting }", root, "", "", Resolvers.new(), .Null, default_limits())
+    let legacy = execute_json_batch(s, batch5, root, Resolvers.new(), .Null, default_limits().with_max_response_bytes(single.len()))
+    assert legacy.len() > single.len() + 200
+    assert default_limits().max_batch_response_bytes == 0
+    // Hard cap at exactly the minimal array size: shape preserved,
+    // total within cap, first item still executes in its room.
+    let probe = execute_json_batch(s, batch5, root, Resolvers.new(), .Null, default_limits().with_max_batch_response_bytes(100000))
+    assert probe.contains("\"greeting\":\"hi\"")
+    let envelope = execute_json_batch(s, batch5, root, Resolvers.new(), .Null, default_limits().with_max_batch_response_bytes(10))
+    assert envelope.contains("RESPONSE_TOO_LARGE")
+    assert !envelope.starts_with("[")
+    assert !envelope.contains("\"greeting\"")
+    // Envelope at a 3-digit cap is one byte longer than at cap 10.
+    let minimal = 2 + 5 * (envelope.len() + 1) + 4
+    let exact = execute_json_batch(s, batch5, root, Resolvers.new(), .Null, default_limits().with_max_batch_response_bytes(minimal))
+    assert exact.starts_with("[")
+    assert exact.len() <= minimal
+    assert exact.contains("\"greeting\":\"hi\"")
+    // One byte below minimal: single envelope, nothing executes.
+    let below = execute_json_batch(s, batch5, root, Resolvers.new(), .Null, default_limits().with_max_batch_response_bytes(minimal - 1))
+    assert !below.starts_with("[")
+    assert below.contains("RESPONSE_TOO_LARGE")
+    assert !below.contains("\"greeting\"")
+    // An item whose envelope would not fit its reserved room is
+    // answered RESPONSE_TOO_LARGE; siblings keep their envelopes
+    // and the total stays within the cap.
+    let mixed = "[{\"query\":\"{ big }\"},{\"query\":\"{ greeting }\"},{\"query\":\"{ greeting }\"}]"
+    let capped = execute_json_batch(s, mixed, root, Resolvers.new(), .Null, default_limits().with_max_batch_response_bytes(600))
+    assert capped.starts_with("[")
+    assert capped.len() <= 600
+    assert capped.contains("RESPONSE_TOO_LARGE")
+    assert !capped.contains(big)
+    // Malformed batch under a hard cap: single bounded envelope.
+    let malformed = execute_json_batch(s, "[{\"extensions\": {}}]", root, Resolvers.new(), .Null, default_limits().with_max_batch_response_bytes(200))
+    assert malformed.len() <= 200
+    assert malformed.contains("RESPONSE_TOO_LARGE") || malformed.contains("BAD_USER_INPUT")
+}
+
+test "r5 schema validation cache hits misses and never serves stale errors" {
+    let good = match parse_schema("type Query { greeting(name: String = \"world\"): String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let good2 = match parse_schema("type Query { greeting(name: String = \"world\"): String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    assert schema_fingerprint(good) == schema_fingerprint(good2)
+    let changed_default = match parse_schema("type Query { greeting(name: String = \"mars\"): String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    assert schema_fingerprint(good) != schema_fingerprint(changed_default)
+    let cache = SchemaValidationCache.new()
+    let root = obj([("greeting", text("hi"))])
+    let first = execute_json_with_schema_cache(good, "{ greeting }", root, "", "", Resolvers.new(), .Null, default_limits(), mut cache)
+    assert first == "{\"data\":{\"greeting\":\"hi\"}}"
+    assert cache.misses == 1
+    assert cache.hits == 0
+    let second = execute_json_with_schema_cache(good, "{ greeting }", root, "", "", Resolvers.new(), .Null, default_limits(), mut cache)
+    assert second == first
+    assert cache.hits == 1
+    assert cache.misses == 1
+    // Mutating the schema (direct field push, bypassing add)
+    // changes the fingerprint: the cache must miss and the new
+    // schema's validation errors must surface, not stale success.
+    let mutated = good.clone()
+    mutated.types.push(object_type("String", [field("x", "String")]))
+    assert schema_fingerprint(mutated) != schema_fingerprint(good)
+    let bad_out = execute_json_with_schema_cache(mutated, "{ greeting }", root, "", "", Resolvers.new(), .Null, default_limits(), mut cache)
+    assert bad_out.contains("reserved name")
+    assert !bad_out.contains("\"data\"")
+    assert cache.misses == 2
+    // Cached errors are served on a hit too: a bad schema does not
+    // become valid by being cached.
+    let bad_again = execute_json_with_schema_cache(mutated, "{ greeting }", root, "", "", Resolvers.new(), .Null, default_limits(), mut cache)
+    assert bad_again.contains("reserved name")
+    assert cache.hits == 2
+    // Changing an input cap the schema scan reads also misses.
+    let doc = match parse_document("{ greeting }") { .Ok(v) => v, .Err(_) => Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() } }
+    let errs = validate_with_schema_cache(good, doc, "", default_limits().with_max_input_bytes(10), mut cache)
+    assert errs.is_empty()
+    assert cache.misses == 3
+    let errs2 = validate_with_schema_cache(good, doc, "", default_limits().with_max_input_bytes(10), mut cache)
+    assert errs2.is_empty()
+    assert cache.hits == 3
+}
+
+test "r5 schema fingerprint covers auth directives and roots" {
+    let plain = match parse_schema("type Query { secret: String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let guarded = match parse_schema("type Query { secret: String @auth(role: \"ADMIN\") }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    assert schema_fingerprint(plain) != schema_fingerprint(guarded)
+    let cache = SchemaValidationCache.new()
+    let root = obj([("secret", text("TOPSECRET"))])
+    let open = execute_json_with_schema_cache(plain, "{ secret }", root, "", "", Resolvers.new(), .Null, default_limits(), mut cache)
+    assert open.contains("TOPSECRET")
+    // Same cache, guarded schema: fingerprint miss, @auth enforced.
+    let denied = execute_json_with_schema_cache(guarded, "{ secret }", root, "", "", Resolvers.new(), .Null, default_limits(), mut cache)
+    assert denied.contains("FORBIDDEN")
+    assert !denied.contains("TOPSECRET")
+    assert cache.misses == 2
+}
+
+test "audit c3 concrete auth and resolver apply through interface" {
+    // @auth and the custom resolver live only on User.secret; the
+    // interface field is plain. Collecting through Node (directly
+    // or via inline fragment) must not bypass either.
+    let schema = match parse_schema("
+        interface Node { id: ID! secret: String }
+        type User implements Node { id: ID! secret: String @auth(role: \"ADMIN\") }
+        type Query { node(id: ID!): Node user(id: ID!): User }
+    ") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let user = obj([("__typename", text("User")), ("id", text("1")), ("secret", text("parent-secret-value"))])
+    let root = obj([("node", user.clone()), ("user", user.clone())])
+    let resolvers = Resolvers.new()
+    resolvers.add("User", "secret", resolve_secret_t)
+    let member = obj([("roles", .List([text("MEMBER")]))])
+    for query in ["{ node(id: \"1\") { secret } }", "{ node(id: \"1\") { ... on Node { secret } } }", "{ node(id: \"1\") { ... on User { secret } } }", "{ user(id: \"1\") { ... on Node { secret } } }"] {
+        let out = execute_json(schema, query, root, "", "", resolvers, member, default_limits())
+        assert out.contains("\"secret\":null")
+        assert out.contains("FORBIDDEN")
+        assert !out.contains("secret-value")
+    }
+    // Authorized through the interface: the concrete resolver
+    // wins over raw parent data.
+    let admin = execute_json(schema, "{ node(id: \"1\") { secret } }", root, "", "", resolvers, obj([("roles", .List([text("ADMIN")]))]), default_limits())
+    assert admin == "{\"data\":{\"node\":{\"secret\":\"resolver-secret-value\"}}}"
+}
+
+test "audit explicit authenticated false vetoes stale identity" {
+    // profile is @auth (authenticated-only), admin_only needs the
+    // ADMIN role: neither stale user nor stale roles may satisfy
+    // them once the context says authenticated: false.
+    let stale = obj([("authenticated", boolean(false)), ("user", text("ana")), ("roles", .List([text("ADMIN")]))])
+    let profile = run_auth("{ user(id: \"1\") { profile } }", stale)
+    assert profile.contains("FORBIDDEN")
+    assert !profile.contains("profile-value")
+    let nested = run_auth("{ user(id: \"1\") { profile } }", obj([("auth", obj([("authenticated", boolean(false)), ("user", text("ana"))]))]))
+    assert nested.contains("FORBIDDEN")
+    assert !nested.contains("profile-value")
+    let admin_only = run_auth("{ admin_only }", stale)
+    assert admin_only.contains("FORBIDDEN")
+    assert !admin_only.contains("admin-value")
+    // Empty-string identity is not authentication either.
+    let empty_user = run_auth("{ user(id: \"1\") { profile } }", obj([("user", text(""))]))
+    assert empty_user.contains("FORBIDDEN")
+    assert !empty_user.contains("profile-value")
+}
+
+test "audit non-ascii strings parse and serialize whole" {
+    // Byte-at-a-time slicing trapped on the first multi-byte
+    // character in quoted strings, block strings, and JSON out.
+    assert run("{ greeting(name: \"café 😀\") }") == "{\"data\":{\"greeting\":\"hello café 😀\"}}"
+    assert run("{ greeting(name: \"\"\"café\n  😀\"\"\") }").contains("café")
+    assert value_json(text("café 😀")) == "\"café 😀\""
+    assert value_json(obj([("café", text("😀"))])) == "{\"café\":\"😀\"}"
 }
