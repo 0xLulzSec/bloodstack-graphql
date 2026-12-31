@@ -355,3 +355,264 @@ test "invalid variables json is a request error" {
     assert out.contains("BAD_USER_INPUT")
     assert !out.contains("\"data\"")
 }
+
+// ---------- fragment DoS ----------
+
+fn doubling_query(levels: u64) -> str {
+    let q = "{ users { ...F${levels} } } fragment F0 on User { name }"
+    let i: u64 = 1
+    loop {
+        if i > levels { break }
+        let prev = i - 1
+        q.push(" fragment F${i} on User { ...F${prev} ...F${prev} }")
+        i = i + 1
+    }
+    q
+}
+
+test "doubling fragments are rejected by complexity, not expanded" {
+    // 30 levels of double spreads: 2^30 expanded fields. Measurement
+    // is memoized per fragment, so this returns immediately with a
+    // complexity error instead of expanding a billion fields.
+    let q = doubling_query(30)
+    let root = obj([("users", .List([ana()]))])
+    let out = execute_json(test_schema(), q, root, "", "", Resolvers.new(), .Null, default_limits())
+    assert out.contains("COMPLEXITY_LIMIT_EXCEEDED")
+    assert !out.contains("\"data\"")
+    let doc = match parse_document(q) { .Ok(v) => v, .Err(_) => Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() } }
+    assert operation_complexity(doc, doc.operations[0]) == 1073741825
+    assert operation_depth(doc, doc.operations[0]) == 2
+}
+
+test "doubling fragments stay linear even with limits disabled" {
+    // Validation and field collection each expand a fragment once
+    // per selection set, so execution merges to a single field.
+    let q = doubling_query(20)
+    let root = obj([("users", .List([ana()]))])
+    let out = execute_json(test_schema(), q, root, "", "", Resolvers.new(), .Null, limits(0, 0))
+    assert out == "{\"data\":{\"users\":[{\"name\":\"Ana\"}]}}"
+}
+
+test "fragment depth through spreads still counts" {
+    let q = "{ users { ...A } } fragment A on User { friends { ...B } } fragment B on User { friends { name } }"
+    let doc = match parse_document(q) { .Ok(v) => v, .Err(_) => Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() } }
+    assert operation_depth(doc, doc.operations[0]) == 4
+    assert operation_complexity(doc, doc.operations[0]) == 4
+}
+
+test "parser nesting is capped instead of overflowing the stack" {
+    let deep_sel = "{ "
+    let i: u64 = 0
+    loop {
+        if i >= 200 { break }
+        deep_sel.push("a { ")
+        i = i + 1
+    }
+    deep_sel.push("name ")
+    let j: u64 = 0
+    loop {
+        if j >= 201 { break }
+        deep_sel.push("} ")
+        j = j + 1
+    }
+    assert parse_document(deep_sel) is .Err(_)
+    let deep_list = "{ greeting(name: "
+    let k: u64 = 0
+    loop {
+        if k >= 200 { break }
+        deep_list.push("[")
+        k = k + 1
+    }
+    assert parse_document(deep_list) is .Err(_)
+    let deep_json = ""
+    let m: u64 = 0
+    loop {
+        if m >= 200 { break }
+        deep_json.push("[")
+        m = m + 1
+    }
+    assert parse_json(deep_json) is .Err(_)
+    let deep_type = "type Query { f: "
+    let n: u64 = 0
+    loop {
+        if n >= 200 { break }
+        deep_type.push("[")
+        n = n + 1
+    }
+    deep_type.push("String")
+    assert parse_schema(deep_type) is .Err(_)
+}
+
+test "duplicate fragment and operation definitions are refused" {
+    assert parse_document("{ greeting } fragment A on Query { greeting } fragment A on Query { greeting }") is .Err(_)
+    assert parse_document("query A { greeting } query A { greeting }") is .Err(_)
+    assert parse_schema("type Query { a: String } type Query { b: String }") is .Err(_)
+}
+
+// ---------- per-field authorization ----------
+
+fn auth_schema() -> Schema {
+    let r = parse_schema("
+        interface Node { id: ID! secret: String @auth(role: \"ADMIN\") }
+        type User implements Node {
+            id: ID!
+            name: String!
+            secret: String
+            token: String @auth(scope: \"tokens:read\")
+            profile: String @auth
+        }
+        type Vault @auth(role: \"ADMIN\") { code: String }
+        type Query {
+            user(id: ID!): User
+            node(id: ID!): Node
+            vault: Vault
+            greeting: String!
+            admin_only: String! @auth(role: \"ADMIN\")
+        }
+    ")
+    match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+}
+
+fn resolve_secret_t(parent: Value, args: Value, context: Value) -> Result<Value, str> {
+    .Ok(text("resolver-secret-value"))
+}
+
+fn run_auth(query: str, context: Value) -> str {
+    let user = obj([("id", text("1")), ("name", text("Ana")), ("secret", text("parent-secret-value")), ("token", text("tok-123")), ("profile", text("profile-value"))])
+    let root = obj([("user", user.clone()), ("node", user.clone()), ("vault", obj([("code", text("vault-code"))])), ("greeting", text("hi")), ("admin_only", text("admin-value"))])
+    let resolvers = Resolvers.new()
+    resolvers.add("User", "secret", resolve_secret_t)
+    execute_json(auth_schema(), query, root, "", "", resolvers, context, default_limits())
+}
+
+test "auth directive denies resolver and default resolution without role" {
+    let anon = run_auth("{ user(id: \"1\") { name secret } }", .Null)
+    assert anon.contains("\"name\":\"Ana\"")
+    assert anon.contains("\"secret\":null")
+    assert anon.contains("FORBIDDEN")
+    assert !anon.contains("resolver-secret-value")
+    assert !anon.contains("parent-secret-value")
+    let member = run_auth("{ user(id: \"1\") { secret } }", obj([("roles", .List([text("MEMBER")]))]))
+    assert member.contains("FORBIDDEN")
+    assert !member.contains("resolver-secret-value")
+    let admin = run_auth("{ user(id: \"1\") { secret } }", obj([("roles", .List([text("ADMIN")]))]))
+    assert admin == "{\"data\":{\"user\":{\"secret\":\"resolver-secret-value\"}}}"
+}
+
+test "auth on interface cannot be bypassed by concrete field" {
+    // User.secret redefines Node.secret without @auth; the interface
+    // policy must still apply (covered above via Query.user) and via
+    // the interface-typed field itself.
+    let out = run_auth("{ node(id: \"1\") { id secret } }", obj([("roles", .List([text("MEMBER")]))]))
+    assert out.contains("\"secret\":null")
+    assert out.contains("FORBIDDEN")
+    assert !out.contains("secret-value")
+}
+
+test "auth scope, authenticated-only, and type-level policies" {
+    let no_scope = run_auth("{ user(id: \"1\") { token } }", obj([("roles", .List([text("ADMIN")]))]))
+    assert no_scope.contains("FORBIDDEN")
+    assert !no_scope.contains("tok-123")
+    let scoped = run_auth("{ user(id: \"1\") { token } }", obj([("scopes", .List([text("tokens:read")]))]))
+    assert scoped.contains("tok-123")
+    let anon_profile = run_auth("{ user(id: \"1\") { profile } }", .Null)
+    assert anon_profile.contains("FORBIDDEN")
+    assert !anon_profile.contains("profile-value")
+    let signed_in = run_auth("{ user(id: \"1\") { profile } }", obj([("authenticated", boolean(true))]))
+    assert signed_in.contains("profile-value")
+    let vault_member = run_auth("{ vault { code } }", obj([("role", text("MEMBER"))]))
+    assert vault_member.contains("FORBIDDEN")
+    assert !vault_member.contains("vault-code")
+    let vault_admin = run_auth("{ vault { code } }", obj([("auth", obj([("roles", .List([text("ADMIN")]))]))]))
+    assert vault_admin.contains("vault-code")
+}
+
+test "auth denial on non-null field bubbles" {
+    let out = run_auth("{ admin_only greeting }", .Null)
+    assert out.contains("\"data\":null")
+    assert out.contains("FORBIDDEN")
+    assert !out.contains("admin-value")
+}
+
+test "unknown or misplaced SDL directives are schema errors, not dropped" {
+    assert parse_schema("type Query { secret: String @auth(role: \"ADMIN\") @tag(name: \"x\") }") is .Err(_)
+    assert parse_schema("type Query { secret: String @requiresAuth }") is .Err(_)
+    assert parse_schema("scalar Date @auth(role: \"ADMIN\") type Query { today: Date }") is .Err(_)
+    assert parse_schema("type Query { secret: String @auth(level: 3) }") is .Err(_)
+    assert parse_schema("type Query { secret: String @auth(role: \"\") }") is .Err(_)
+    assert parse_schema("directive @tag(name: String) on FIELD_DEFINITION type Query { a: String }") is .Err(_)
+    assert parse_schema("directive @auth(role: String) on FIELD_DEFINITION type Query { secret: String @auth(role: \"ADMIN\") }") is .Ok(_)
+}
+
+test "deprecated and specifiedBy directives are recorded" {
+    let r = parse_schema("scalar Url @specifiedBy(url: \"https://example.com/url\") enum Color { RED GREEN @deprecated(reason: \"use RED\") } type Query { old: String @deprecated(reason: \"gone\") site: Url color: Color }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("old", text("x")), ("site", text("https://example.com")), ("color", text("RED"))])
+    let out = execute_json(s, "{ __type(name: \"Query\") { fields { name isDeprecated deprecationReason } } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert out.contains("\"name\":\"old\"")
+    assert out.contains("\"isDeprecated\":true")
+    assert out.contains("gone")
+    let scalar_out = execute_json(s, "{ __type(name: \"Url\") { specifiedByURL } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert scalar_out.contains("https://example.com/url")
+    let enum_out = execute_json(s, "{ __type(name: \"Color\") { enumValues { name isDeprecated } } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert enum_out.contains("\"name\":\"GREEN\",\"isDeprecated\":true")
+}
+
+fn authz_hook_t(context: Value, type_name: str, field_name: str, args: Value) -> bool {
+    if field_name == "secret" { return false }
+    if field_name == "user" {
+        // Arguments are visible to the hook: only own record.
+        return args.get("id").as_text() == context.get("subject").as_text()
+    }
+    true
+}
+
+test "authz hook runs before resolvers and sees arguments" {
+    let user = obj([("id", text("1")), ("name", text("Ana")), ("secret", text("parent-secret-value"))])
+    let root = obj([("user", user.clone()), ("greeting", text("hi"))])
+    let resolvers = Resolvers.new()
+    resolvers.add("User", "secret", resolve_secret_t)
+    let own = execute_json_with_authz(auth_schema(), "{ user(id: \"1\") { name secret } }", root, "", "", resolvers, obj([("subject", text("1")), ("roles", .List([text("ADMIN")]))]), default_limits(), Authz.hook(authz_hook_t))
+    assert own.contains("\"name\":\"Ana\"")
+    assert own.contains("\"secret\":null")
+    assert own.contains("FORBIDDEN")
+    assert !own.contains("secret-value")
+    let other = execute_json_with_authz(auth_schema(), "{ user(id: \"2\") { name } }", root, "", "", resolvers, obj([("subject", text("1"))]), default_limits(), Authz.hook(authz_hook_t))
+    assert other.contains("\"user\":null")
+    assert other.contains("FORBIDDEN")
+}
+
+fn authz_public_t(context: Value, type_name: str, field_name: str, args: Value) -> bool {
+    field_name == "greeting" || field_name == "user" || field_name == "name"
+}
+
+test "deny-by-default requires an explicit policy per field" {
+    let user = obj([("id", text("1")), ("name", text("Ana")), ("secret", text("parent-secret-value"))])
+    let root = obj([("user", user.clone()), ("greeting", text("hi")), ("admin_only", text("admin-value"))])
+    // No hook: only @auth-carrying fields (with the role) and
+    // __typename resolve; plain fields are denied.
+    let out = execute_json_with_authz(auth_schema(), "{ __typename greeting admin_only }", root, "", "", Resolvers.new(), obj([("roles", .List([text("ADMIN")]))]), default_limits(), Authz.deny_by_default())
+    assert out.contains("\"__typename\":\"Query\"")
+    assert out.contains("\"greeting\":null")
+    assert out.contains("\"admin_only\":\"admin-value\"")
+    assert out.contains("FORBIDDEN")
+    // A hook explicitly allowing public fields opens exactly those.
+    let hooked = execute_json_with_authz(auth_schema(), "{ greeting user(id: \"1\") { name secret } }", root, "", "", Resolvers.new(), obj([("roles", .List([text("ADMIN")]))]), default_limits(), Authz.deny_by_default_with(authz_public_t))
+    assert hooked.contains("\"greeting\":\"hi\"")
+    assert hooked.contains("\"name\":\"Ana\"")
+    assert hooked.contains("\"secret\":null")
+    assert !hooked.contains("secret-value")
+}
+
+test "builder field_auth is enforced like SDL auth" {
+    let s = Schema.new("Query")
+    s.add(object_type("Query", [field("open", "String"), field_auth("closed", "String", "ADMIN")]))
+    let root = obj([("open", text("open-value")), ("closed", text("closed-value"))])
+    let anon = execute_json(s, "{ open closed }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert anon.contains("open-value")
+    assert anon.contains("\"closed\":null")
+    assert anon.contains("FORBIDDEN")
+    assert !anon.contains("closed-value")
+    let admin = execute_json(s, "{ closed }", root, "", "", Resolvers.new(), obj([("role", text("ADMIN"))]), default_limits())
+    assert admin.contains("closed-value")
+}

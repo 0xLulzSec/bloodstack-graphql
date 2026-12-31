@@ -137,6 +137,7 @@ pub struct VariableDef {
     type_name: str
     default: InputValue
     has_default: bool
+    directives: Vec<Directive>
 }
 
 pub struct Operation {
@@ -171,6 +172,7 @@ pub struct ArgDef {
     default: Value
     has_default: bool
     description: str
+    directives: Vec<Directive>
 }
 
 pub struct FieldDef {
@@ -178,6 +180,7 @@ pub struct FieldDef {
     type_name: str
     args: Vec<ArgDef>
     description: str
+    directives: Vec<Directive>
 }
 
 pub struct TypeDef {
@@ -185,8 +188,11 @@ pub struct TypeDef {
     kind: str
     fields: Vec<FieldDef>
     enum_values: Vec<str>
+    // Parallel to enum_values: directives recorded per enum value.
+    enum_directives: Vec<Vec<Directive>>
     interfaces: Vec<str>
     description: str
+    directives: Vec<Directive>
 }
 
 pub struct Schema {
@@ -197,35 +203,77 @@ pub struct Schema {
 }
 
 pub fn arg(name: str, type_name: str) -> ArgDef {
-    ArgDef { name: name.clone(), type_name: type_name.clone(), default: .Null, has_default: false, description: "" }
+    ArgDef { name: name.clone(), type_name: type_name.clone(), default: .Null, has_default: false, description: "", directives: Vec.new<Directive>() }
 }
 
 pub fn arg_default(name: str, type_name: str, default: Value) -> ArgDef {
-    ArgDef { name: name.clone(), type_name: type_name.clone(), default: default.clone(), has_default: true, description: "" }
+    ArgDef { name: name.clone(), type_name: type_name.clone(), default: default.clone(), has_default: true, description: "", directives: Vec.new<Directive>() }
 }
 
 pub fn field(name: str, type_name: str) -> FieldDef {
-    FieldDef { name: name.clone(), type_name: type_name.clone(), args: Vec.new<ArgDef>(), description: "" }
+    FieldDef { name: name.clone(), type_name: type_name.clone(), args: Vec.new<ArgDef>(), description: "", directives: Vec.new<Directive>() }
 }
 
 pub fn field_args(name: str, type_name: str, args: Vec<ArgDef>) -> FieldDef {
-    FieldDef { name: name.clone(), type_name: type_name.clone(), args: args.clone(), description: "" }
+    FieldDef { name: name.clone(), type_name: type_name.clone(), args: args.clone(), description: "", directives: Vec.new<Directive>() }
+}
+
+// An @auth directive value as stored on a field or type definition.
+// With no arguments it requires an authenticated context; role/roles
+// and scope/scopes are any-of requirements checked against the
+// context (see the authorization section below).
+pub fn auth_directive(role: str) -> Directive {
+    let args = Vec.new<Argument>()
+    if !role.is_empty() {
+        args.push(Argument { name: "role", value: .Text(role.clone()) })
+    }
+    Directive { name: "auth", args: args }
+}
+
+pub fn field_auth(name: str, type_name: str, role: str) -> FieldDef {
+    let f = field(name, type_name)
+    f.directives.push(auth_directive(role))
+    f
+}
+
+pub fn field_args_auth(name: str, type_name: str, args: Vec<ArgDef>, role: str) -> FieldDef {
+    let f = field_args(name, type_name, args)
+    f.directives.push(auth_directive(role))
+    f
+}
+
+pub fn FieldDef.require_role(mut f: FieldDef, role: str) {
+    f.directives.push(auth_directive(role))
+}
+
+pub fn FieldDef.require_authenticated(mut f: FieldDef) {
+    f.directives.push(auth_directive(""))
+}
+
+pub fn TypeDef.require_role(mut t: TypeDef, role: str) {
+    t.directives.push(auth_directive(role))
+}
+
+pub fn TypeDef.require_authenticated(mut t: TypeDef) {
+    t.directives.push(auth_directive(""))
 }
 
 pub fn object_type(name: str, fields: Vec<FieldDef>) -> TypeDef {
-    TypeDef { name: name.clone(), kind: "object", fields: fields.clone(), enum_values: Vec.new<str>(), interfaces: Vec.new<str>(), description: "" }
+    TypeDef { name: name.clone(), kind: "object", fields: fields.clone(), enum_values: Vec.new<str>(), enum_directives: Vec.new<Vec<Directive>>(), interfaces: Vec.new<str>(), description: "", directives: Vec.new<Directive>() }
 }
 
 pub fn input_type(name: str, fields: Vec<FieldDef>) -> TypeDef {
-    TypeDef { name: name.clone(), kind: "input", fields: fields.clone(), enum_values: Vec.new<str>(), interfaces: Vec.new<str>(), description: "" }
+    TypeDef { name: name.clone(), kind: "input", fields: fields.clone(), enum_values: Vec.new<str>(), enum_directives: Vec.new<Vec<Directive>>(), interfaces: Vec.new<str>(), description: "", directives: Vec.new<Directive>() }
 }
 
 pub fn enum_type(name: str, values: Vec<str>) -> TypeDef {
-    TypeDef { name: name.clone(), kind: "enum", fields: Vec.new<FieldDef>(), enum_values: values.clone(), interfaces: Vec.new<str>(), description: "" }
+    let dirs = Vec.new<Vec<Directive>>()
+    for _v in values { dirs.push(Vec.new<Directive>()) }
+    TypeDef { name: name.clone(), kind: "enum", fields: Vec.new<FieldDef>(), enum_values: values.clone(), enum_directives: dirs, interfaces: Vec.new<str>(), description: "", directives: Vec.new<Directive>() }
 }
 
 pub fn scalar_type(name: str) -> TypeDef {
-    TypeDef { name: name.clone(), kind: "scalar", fields: Vec.new<FieldDef>(), enum_values: Vec.new<str>(), interfaces: Vec.new<str>(), description: "" }
+    TypeDef { name: name.clone(), kind: "scalar", fields: Vec.new<FieldDef>(), enum_values: Vec.new<str>(), enum_directives: Vec.new<Vec<Directive>>(), interfaces: Vec.new<str>(), description: "", directives: Vec.new<Directive>() }
 }
 
 pub fn Schema.new(query_type: str) -> Schema {
@@ -250,17 +298,32 @@ pub fn Schema.set_subscription(mut s: Schema, name: str) { s.subscription_type =
 
 // Type reference helpers: "[User!]!" -> base "User", list, non-null.
 pub fn base_type(type_name: str) -> str {
-    let t = type_name.trim()
-    if t.ends_with("!") { return base_type(t[0..t.len() - 1].clone()) }
-    if t.starts_with("[") && t.ends_with("]") { return base_type(t[1..t.len() - 1].clone()) }
-    t.clone()
+    // Iterative: a builder-supplied type reference must not be able to
+    // exhaust the stack through wrapper nesting.
+    let t = type_name.trim().clone()
+    loop {
+        if t.ends_with("!") {
+            t = t[0..t.len() - 1].clone()
+        } else if t.starts_with("[") && t.ends_with("]") && t.len() >= 2 {
+            t = t[1..t.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    t
 }
 
 pub fn is_non_null(type_name: str) -> bool { type_name.trim().ends_with("!") }
 
 pub fn is_list_type(type_name: str) -> bool {
-    let t = type_name.trim()
-    if t.ends_with("!") { return is_list_type(t[0..t.len() - 1].clone()) }
+    let t = type_name.trim().clone()
+    loop {
+        if t.ends_with("!") {
+            t = t[0..t.len() - 1].clone()
+        } else {
+            break
+        }
+    }
     t.starts_with("[")
 }
 
@@ -361,16 +424,29 @@ fn field_def_for(s: Schema, type_name: str, field_name: str) -> Option<FieldDef>
         return .Some(field_args("__type", "__Type", [arg("name", "String!")]))
     }
     let t = match s.find_type(type_name) { .Some(v) => v, .None => return .None }
+    let found: Option<FieldDef> = .None
     for f in t.fields {
-        if f.name == field_name { return .Some(f.clone()) }
+        if f.name == field_name { found = .Some(f.clone()) }
     }
     for iface in t.interfaces {
         let it = match s.find_type(iface) { .Some(v) => v, .None => continue }
         for f in it.fields {
-            if f.name == field_name { return .Some(f.clone()) }
+            if f.name == field_name {
+                match found {
+                    .None => found = .Some(f.clone()),
+                    .Some(existing) => {
+                        // Directives declared on the interface field
+                        // (notably @auth) stay in force even when the
+                        // concrete type redefines the field without them.
+                        let fd = existing.clone()
+                        for d in f.directives { fd.directives.push(d.clone()) }
+                        found = .Some(fd)
+                    },
+                }
+            }
         }
     }
-    .None
+    found
 }
 
 // ---------- limits and resolvers ----------
@@ -420,6 +496,44 @@ fn Resolvers.find(r: Resolvers, type_name: str, field_name: str) -> Option<fn(Va
     .None
 }
 
+// Per-field authorization hook. The handler receives the caller
+// context, the concrete type name, the field name, and the resolved
+// arguments, and returns whether the field may resolve. It runs
+// before any resolver or default (parent-object) resolution, in
+// addition to @auth directives declared in the schema: every
+// configured gate must pass. With deny_by_default, a field carrying
+// no @auth policy (on the field, its type, or an interface it
+// implements) is denied unless the handler explicitly allows it;
+// __typename is always allowed. Denial is a FORBIDDEN field error
+// with a null value (bubbling through non-null positions) and the
+// resolver is never invoked.
+pub struct Authz {
+    handlers: Vec<fn(Value, str, str, Value) -> bool>
+    deny_by_default: bool
+}
+
+pub fn Authz.new() -> Authz {
+    Authz { handlers: Vec.new<fn(Value, str, str, Value) -> bool>(), deny_by_default: false }
+}
+
+pub fn Authz.hook(handler: fn(Value, str, str, Value) -> bool) -> Authz {
+    let a = Authz.new()
+    a.handlers.push(handler)
+    a
+}
+
+pub fn Authz.deny_by_default_with(handler: fn(Value, str, str, Value) -> bool) -> Authz {
+    let a = Authz.hook(handler)
+    a.deny_by_default = true
+    a
+}
+
+pub fn Authz.deny_by_default() -> Authz {
+    let a = Authz.new()
+    a.deny_by_default = true
+    a
+}
+
 pub struct Response {
     data: Value
     has_data: bool
@@ -432,15 +546,37 @@ fn request_error(errors: Vec<GqlError>) -> Response {
 
 // ---------- parser ----------
 
+// Hard parser bounds, enforced before any depth/complexity limit can
+// apply: nesting beyond this in selection sets, input values, type
+// references, or JSON is a parse error, never a stack overflow.
+const MAX_NESTING: u64 = 64
+const MAX_DOCUMENT_BYTES: u64 = 4194304
+const MAX_FRAGMENTS: u64 = 512
+const MAX_OPERATIONS: u64 = 512
+
 struct Parser {
     src: str
     pos: u64
     error: str
     error_pos: u64
+    depth: u64
 }
 
 fn Parser.new(src: str) -> Parser {
-    Parser { src: src.clone(), pos: 0, error: "", error_pos: 0 }
+    Parser { src: src.clone(), pos: 0, error: "", error_pos: 0, depth: 0 }
+}
+
+fn Parser.enter(mut p: Parser) -> bool {
+    p.depth = p.depth + 1
+    if p.depth > MAX_NESTING {
+        p.fail("document nesting exceeds the maximum of ${MAX_NESTING} levels")
+        return false
+    }
+    true
+}
+
+fn Parser.leave(mut p: Parser) {
+    if p.depth > 0 { p.depth = p.depth - 1 }
 }
 
 fn Parser.fail(mut p: Parser, message: str) {
@@ -532,7 +668,7 @@ fn Parser.name(mut p: Parser) -> str {
 }
 
 fn Parser.peek_name(p: Parser) -> str {
-    let q = Parser { src: p.src.clone(), pos: p.pos, error: "", error_pos: 0 }
+    let q = Parser { src: p.src.clone(), pos: p.pos, error: "", error_pos: 0, depth: 0 }
     q.skip()
     if !is_name_start(q.peek()) { return "" }
     let start = q.pos
@@ -823,6 +959,7 @@ fn Parser.value(mut p: Parser, const_only: bool) -> InputValue {
     }
     if b == 34 { return .Text(p.string()) }
     if b == 91 {
+        if !p.enter() { return .Null }
         p.pos = p.pos + 1
         let items = Vec.new<InputValue>()
         loop {
@@ -838,9 +975,11 @@ fn Parser.value(mut p: Parser, const_only: bool) -> InputValue {
             items.push(p.value(const_only))
             if !p.error.is_empty() { break }
         }
+        p.leave()
         return .List(items)
     }
     if b == 123 {
+        if !p.enter() { return .Null }
         p.pos = p.pos + 1
         let pairs = Vec.new<(str, InputValue)>()
         loop {
@@ -862,6 +1001,7 @@ fn Parser.value(mut p: Parser, const_only: bool) -> InputValue {
             pairs.push((key, v))
             if !p.error.is_empty() { break }
         }
+        p.leave()
         return .Object(pairs)
     }
     if b == 45 || (b >= 48 && b <= 57) { return p.number() }
@@ -922,7 +1062,11 @@ fn Parser.directives(mut p: Parser, const_only: bool) -> Vec<Directive> {
 
 fn Parser.selection_set(mut p: Parser) -> Vec<Selection> {
     let out = Vec.new<Selection>()
-    if !p.expect(123, "'{'") { return out }
+    if !p.enter() { return out }
+    if !p.expect(123, "'{'") {
+        p.leave()
+        return out
+    }
     loop {
         p.skip()
         if p.peek() == 125 {
@@ -939,6 +1083,7 @@ fn Parser.selection_set(mut p: Parser) -> Vec<Selection> {
     if out.is_empty() && p.error.is_empty() {
         p.fail("selection set must not be empty")
     }
+    p.leave()
     out
 }
 
@@ -990,8 +1135,10 @@ fn Parser.type_ref(mut p: Parser) -> str {
     p.skip()
     let out = ""
     if p.peek() == 91 {
+        if !p.enter() { return out }
         p.pos = p.pos + 1
         let inner = p.type_ref()
+        p.leave()
         if !p.expect(93, "']'") { return out }
         out.push("[${inner}]")
     } else {
@@ -1032,11 +1179,11 @@ fn Parser.variable_defs(mut p: Parser) -> Vec<VariableDef> {
             default = p.value(true)
             has_default = true
         }
-        let _dirs = p.directives(true)
+        let dirs = p.directives(true)
         for v in out {
             if v.name == name { p.fail("duplicate variable '$${name}'") }
         }
-        out.push(VariableDef { name: name, type_name: type_name, default: default, has_default: has_default })
+        out.push(VariableDef { name: name, type_name: type_name, default: default, has_default: has_default, directives: dirs })
         if !p.error.is_empty() { break }
     }
     if out.is_empty() && p.error.is_empty() {
@@ -1046,6 +1193,9 @@ fn Parser.variable_defs(mut p: Parser) -> Vec<VariableDef> {
 }
 
 pub fn parse_document(source: str) -> Result<Document, GqlError> {
+    if source.len() > MAX_DOCUMENT_BYTES {
+        return .Err(gql_error("document exceeds the maximum size of ${MAX_DOCUMENT_BYTES} bytes", "GRAPHQL_PARSE_FAILED"))
+    }
     let p = Parser.new(source)
     let doc = Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() }
     loop {
@@ -1082,6 +1232,44 @@ pub fn parse_document(source: str) -> Result<Document, GqlError> {
         }
         if !p.error.is_empty() { break }
     }
+    if p.error.is_empty() && doc.fragments.len() > MAX_FRAGMENTS {
+        p.fail("document contains more than ${MAX_FRAGMENTS} fragments")
+    }
+    if p.error.is_empty() && doc.operations.len() > MAX_OPERATIONS {
+        p.fail("document contains more than ${MAX_OPERATIONS} operations")
+    }
+    if p.error.is_empty() {
+        // Duplicate definitions would let a later fragment or
+        // operation shadow an earlier one; refuse them outright.
+        let i: u64 = 0
+        loop {
+            if i >= doc.fragments.len() { break }
+            let j = i + 1
+            loop {
+                if j >= doc.fragments.len() { break }
+                if doc.fragments[i].name == doc.fragments[j].name {
+                    p.fail("duplicate fragment definition '${doc.fragments[i].name}'")
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        let a: u64 = 0
+        loop {
+            if a >= doc.operations.len() { break }
+            if !doc.operations[a].name.is_empty() {
+                let b = a + 1
+                loop {
+                    if b >= doc.operations.len() { break }
+                    if doc.operations[a].name == doc.operations[b].name {
+                        p.fail("duplicate operation definition '${doc.operations[a].name}'")
+                    }
+                    b = b + 1
+                }
+            }
+            a = a + 1
+        }
+    }
     if !p.error.is_empty() {
         return .Err(parser_error(p, "GRAPHQL_PARSE_FAILED"))
     }
@@ -1097,6 +1285,91 @@ fn Parser.description(mut p: Parser) -> str {
     p.skip()
     if p.peek() == 34 { return p.string() }
     ""
+}
+
+// SDL directives are never silently dropped. Only directives this
+// package records and enforces are accepted, each only where it is
+// meaningful: @auth on object/interface types and their fields,
+// @deprecated on fields, arguments, input fields, and enum values,
+// and @specifiedBy on scalars. Anything else is a schema error, so
+// a schema that looks protected cannot execute unprotected.
+fn check_sdl_directives(mut p: Parser, directives: Vec<Directive>, location: str) {
+    for d in directives {
+        if d.name == "auth" {
+            if location != "FIELD_DEFINITION" && location != "OBJECT" && location != "INTERFACE" {
+                p.fail("directive '@auth' is not allowed on ${location}")
+                continue
+            }
+            for a in d.args {
+                if a.name == "role" || a.name == "scope" {
+                    match a.value {
+                        .Text(v) => {
+                            if v.is_empty() { p.fail("directive '@auth' argument '${a.name}' must not be empty") }
+                        },
+                        .Enum(_) => {},
+                        _ => p.fail("directive '@auth' argument '${a.name}' must be a string"),
+                    }
+                } else if a.name == "roles" || a.name == "scopes" {
+                    match a.value {
+                        .List(items) => {
+                            if items.is_empty() { p.fail("directive '@auth' argument '${a.name}' must not be empty") }
+                            for item in items {
+                                match item {
+                                    .Text(v) => {
+                                        if v.is_empty() { p.fail("directive '@auth' argument '${a.name}' must not contain empty strings") }
+                                    },
+                                    .Enum(_) => {},
+                                    _ => p.fail("directive '@auth' argument '${a.name}' must be a list of strings"),
+                                }
+                            }
+                        },
+                        _ => p.fail("directive '@auth' argument '${a.name}' must be a list of strings"),
+                    }
+                } else {
+                    p.fail("unknown argument '${a.name}' on directive '@auth'")
+                }
+            }
+        } else if d.name == "deprecated" {
+            if location != "FIELD_DEFINITION" && location != "ARGUMENT_DEFINITION" && location != "INPUT_FIELD_DEFINITION" && location != "ENUM_VALUE" {
+                p.fail("directive '@deprecated' is not allowed on ${location}")
+                continue
+            }
+            for a in d.args {
+                if a.name != "reason" {
+                    p.fail("unknown argument '${a.name}' on directive '@deprecated'")
+                } else {
+                    match a.value {
+                        .Text(_) => {},
+                        _ => p.fail("directive '@deprecated' argument 'reason' must be a string"),
+                    }
+                }
+            }
+        } else if d.name == "specifiedBy" {
+            if location != "SCALAR" {
+                p.fail("directive '@specifiedBy' is not allowed on ${location}")
+                continue
+            }
+            let has_url = false
+            for a in d.args {
+                if a.name != "url" {
+                    p.fail("unknown argument '${a.name}' on directive '@specifiedBy'")
+                } else {
+                    has_url = true
+                    match a.value {
+                        .Text(v) => {
+                            if v.is_empty() { p.fail("directive '@specifiedBy' argument 'url' must not be empty") }
+                        },
+                        _ => p.fail("directive '@specifiedBy' argument 'url' must be a string"),
+                    }
+                }
+            }
+            if !has_url {
+                p.fail("directive '@specifiedBy' requires argument 'url'")
+            }
+        } else {
+            p.fail("unsupported directive '@${d.name}' in schema definition; refusing to drop it silently")
+        }
+    }
 }
 
 fn Parser.arg_defs(mut p: Parser) -> Vec<ArgDef> {
@@ -1127,8 +1400,12 @@ fn Parser.arg_defs(mut p: Parser) -> Vec<ArgDef> {
             default = coerce_input(v, Value.Null)
             has_default = true
         }
-        let _dirs = p.directives(true)
-        out.push(ArgDef { name: name, type_name: type_name, default: default, has_default: has_default, description: desc })
+        let dirs = p.directives(true)
+        check_sdl_directives(mut p, dirs, "ARGUMENT_DEFINITION")
+        for a in out {
+            if a.name == name { p.fail("duplicate argument '${name}'") }
+        }
+        out.push(ArgDef { name: name, type_name: type_name, default: default, has_default: has_default, description: desc, directives: dirs })
         if !p.error.is_empty() { break }
     }
     out
@@ -1158,14 +1435,15 @@ fn Parser.field_defs(mut p: Parser, is_input: bool) -> Vec<FieldDef> {
                 p.pos = p.pos + 1
                 let v = p.value(true)
                 let dflt = coerce_input(v, Value.Null)
-                args.push(ArgDef { name: "__default", type_name: type_name.clone(), default: dflt, has_default: true, description: "" })
+                args.push(ArgDef { name: "__default", type_name: type_name.clone(), default: dflt, has_default: true, description: "", directives: Vec.new<Directive>() })
             }
         }
-        let _dirs = p.directives(true)
+        let dirs = p.directives(true)
+        check_sdl_directives(mut p, dirs, if is_input { "INPUT_FIELD_DEFINITION" } else { "FIELD_DEFINITION" })
         for f in out {
             if f.name == name { p.fail("duplicate field '${name}'") }
         }
-        out.push(FieldDef { name: name, type_name: type_name, args: args, description: desc })
+        out.push(FieldDef { name: name, type_name: type_name, args: args, description: desc, directives: dirs })
         if !p.error.is_empty() { break }
     }
     out
@@ -1173,13 +1451,19 @@ fn Parser.field_defs(mut p: Parser, is_input: bool) -> Vec<FieldDef> {
 
 // Parses a schema written in SDL: object, input, interface, enum,
 // scalar, and union definitions, an optional schema block naming the
-// root operation types, descriptions, argument defaults, and
-// directive definitions (recorded nowhere; execution honours the
-// built-in skip and include directives). Root types default to the
+// root operation types, descriptions, and argument defaults.
+// Directives are recorded and enforced (@auth, @deprecated,
+// @specifiedBy); any other directive, or one in a position where it
+// is not enforced, is a schema error rather than being dropped.
+// Root types default to the
 // conventional Query, Mutation, and Subscription names when defined.
 pub fn parse_schema(source: str) -> Result<Schema, GqlError> {
+    if source.len() > MAX_DOCUMENT_BYTES {
+        return .Err(gql_error("schema exceeds the maximum size of ${MAX_DOCUMENT_BYTES} bytes", "GRAPHQL_PARSE_FAILED"))
+    }
     let p = Parser.new(source)
     let schema = Schema.new("Query")
+    let defined_types = Vec.new<str>()
     let named_roots = false
     loop {
         let desc = p.description()
@@ -1202,15 +1486,22 @@ pub fn parse_schema(source: str) -> Result<Schema, GqlError> {
                     interfaces.push(p.name())
                 }
             }
-            let _dirs = p.directives(true)
+            let dirs = p.directives(true)
+            check_sdl_directives(mut p, dirs, if keyword == "type" { "OBJECT" } else if keyword == "interface" { "INTERFACE" } else { "INPUT_OBJECT" })
+            if defined_types.contains(name) { p.fail("duplicate type definition '${name}'") }
+            defined_types.push(name.clone())
             let fields = p.field_defs(keyword == "input")
             let kind = if keyword == "type" { "object" } else { keyword.clone() }
-            schema.add(TypeDef { name: name, kind: kind, fields: fields, enum_values: Vec.new<str>(), interfaces: interfaces, description: desc })
+            schema.add(TypeDef { name: name, kind: kind, fields: fields, enum_values: Vec.new<str>(), enum_directives: Vec.new<Vec<Directive>>(), interfaces: interfaces, description: desc, directives: dirs })
         } else if keyword == "enum" {
             p.name()
             let name = p.name()
-            let _dirs = p.directives(true)
+            let dirs = p.directives(true)
+            check_sdl_directives(mut p, dirs, "ENUM")
+            if defined_types.contains(name) { p.fail("duplicate type definition '${name}'") }
+            defined_types.push(name.clone())
             let values = Vec.new<str>()
+            let value_dirs = Vec.new<Vec<Directive>>()
             if p.expect(123, "'{'") {
                 loop {
                     let _vdesc = p.description()
@@ -1223,21 +1514,31 @@ pub fn parse_schema(source: str) -> Result<Schema, GqlError> {
                         p.fail("unterminated enum definition")
                         break
                     }
-                    values.push(p.name())
-                    let _vdirs = p.directives(true)
+                    let vname = p.name()
+                    if values.contains(vname) { p.fail("duplicate enum value '${vname}'") }
+                    values.push(vname)
+                    let vdirs = p.directives(true)
+                    check_sdl_directives(mut p, vdirs, "ENUM_VALUE")
+                    value_dirs.push(vdirs)
                     if !p.error.is_empty() { break }
                 }
             }
-            schema.add(TypeDef { name: name, kind: "enum", fields: Vec.new<FieldDef>(), enum_values: values, interfaces: Vec.new<str>(), description: desc })
+            schema.add(TypeDef { name: name, kind: "enum", fields: Vec.new<FieldDef>(), enum_values: values, enum_directives: value_dirs, interfaces: Vec.new<str>(), description: desc, directives: dirs })
         } else if keyword == "scalar" {
             p.name()
             let name = p.name()
-            let _dirs = p.directives(true)
-            schema.add(TypeDef { name: name, kind: "scalar", fields: Vec.new<FieldDef>(), enum_values: Vec.new<str>(), interfaces: Vec.new<str>(), description: desc })
+            let dirs = p.directives(true)
+            check_sdl_directives(mut p, dirs, "SCALAR")
+            if defined_types.contains(name) { p.fail("duplicate type definition '${name}'") }
+            defined_types.push(name.clone())
+            schema.add(TypeDef { name: name, kind: "scalar", fields: Vec.new<FieldDef>(), enum_values: Vec.new<str>(), enum_directives: Vec.new<Vec<Directive>>(), interfaces: Vec.new<str>(), description: desc, directives: dirs })
         } else if keyword == "union" {
             p.name()
             let name = p.name()
-            let _dirs = p.directives(true)
+            let dirs = p.directives(true)
+            check_sdl_directives(mut p, dirs, "UNION")
+            if defined_types.contains(name) { p.fail("duplicate type definition '${name}'") }
+            defined_types.push(name.clone())
             let members = Vec.new<str>()
             p.skip()
             if p.peek() == 61 {
@@ -1252,10 +1553,11 @@ pub fn parse_schema(source: str) -> Result<Schema, GqlError> {
                     members.push(p.name())
                 }
             }
-            schema.add(TypeDef { name: name, kind: "union", fields: Vec.new<FieldDef>(), enum_values: members, interfaces: Vec.new<str>(), description: desc })
+            schema.add(TypeDef { name: name, kind: "union", fields: Vec.new<FieldDef>(), enum_values: members, enum_directives: Vec.new<Vec<Directive>>(), interfaces: Vec.new<str>(), description: desc, directives: dirs })
         } else if keyword == "schema" {
             p.name()
-            let _dirs = p.directives(true)
+            let dirs = p.directives(true)
+            check_sdl_directives(mut p, dirs, "SCHEMA")
             named_roots = true
             if p.expect(123, "'{'") {
                 loop {
@@ -1281,7 +1583,10 @@ pub fn parse_schema(source: str) -> Result<Schema, GqlError> {
         } else if keyword == "directive" {
             p.name()
             if !p.expect(64, "'@'") { break }
-            p.name()
+            let dname = p.name()
+            if dname != "auth" && dname != "deprecated" && dname != "specifiedBy" {
+                p.fail("unsupported directive definition '@${dname}'; refusing to drop it silently")
+            }
             let _args = p.arg_defs()
             if p.peek_name() == "repeatable" { p.name() }
             if p.name() != "on" { p.fail("expected 'on' in directive definition") }
@@ -1389,40 +1694,95 @@ struct Measure {
     complexity: u64
 }
 
-fn measure_selections(doc: Document, selections: Vec<Selection>, depth: u64, visited: Vec<str>, mut errors: Vec<GqlError>) -> Measure {
+// Complexity saturates instead of overflowing: a fragment that
+// spreads a doubling fragment 100 times has complexity 2^100, which
+// must read as "far over any limit", never wrap to a small number.
+const COMPLEXITY_SATURATION: u64 = 4000000000000000000
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a >= COMPLEXITY_SATURATION || b >= COMPLEXITY_SATURATION - a {
+        return COMPLEXITY_SATURATION
+    }
+    a + b
+}
+
+// Memoized per-fragment measurement. Each fragment is measured once
+// (relative depth delta + complexity), so a chain of fragments each
+// spreading the previous one twice costs linear time in the document
+// size instead of 2^levels expansions before the complexity limit
+// can reject it. state: 1 = on the current DFS stack (cycle if
+// re-entered), 2 = measured.
+struct FragMeasure {
+    name: str
+    depth_delta: u64
+    complexity: u64
+    state: u64
+}
+
+fn measure_fragment(doc: Document, name: str, mut memo: Vec<FragMeasure>, mut errors: Vec<GqlError>) -> Measure {
+    let i: u64 = 0
+    loop {
+        if i >= memo.len() { break }
+        if memo[i].name == name {
+            if memo[i].state == 1 {
+                errors.push(gql_error("fragment cycle detected through '${name}'", "GRAPHQL_VALIDATION_FAILED"))
+                return Measure { depth: 0, complexity: COMPLEXITY_SATURATION }
+            }
+            return Measure { depth: memo[i].depth_delta, complexity: memo[i].complexity }
+        }
+        i = i + 1
+    }
+    match find_fragment(doc, name) {
+        .None => {
+            errors.push(gql_error("unknown fragment '${name}'", "GRAPHQL_VALIDATION_FAILED"))
+            memo.push(FragMeasure { name: name.clone(), depth_delta: 0, complexity: 0, state: 2 })
+            Measure { depth: 0, complexity: 0 }
+        },
+        .Some(frag) => {
+            memo.push(FragMeasure { name: name.clone(), depth_delta: 0, complexity: 0, state: 1 })
+            // Measure at base depth 1: a fragment of leaf fields has
+            // depth 1 there, i.e. delta 0 wherever it is spread.
+            let sub = measure_selections(doc, frag.selections, 1, mut memo, mut errors)
+            let delta = if sub.depth > 0 { sub.depth - 1 } else { 0 }
+            let j: u64 = 0
+            loop {
+                if j >= memo.len() { break }
+                if memo[j].name == name {
+                    memo[j].depth_delta = delta
+                    memo[j].complexity = sub.complexity
+                    memo[j].state = 2
+                }
+                j = j + 1
+            }
+            Measure { depth: delta, complexity: sub.complexity }
+        },
+    }
+}
+
+fn measure_selections(doc: Document, selections: Vec<Selection>, depth: u64, mut memo: Vec<FragMeasure>, mut errors: Vec<GqlError>) -> Measure {
     let m = Measure { depth: depth, complexity: 0 }
     for sel in selections {
         match sel {
             .Field(f) => {
-                m.complexity = m.complexity + 1
+                m.complexity = sat_add(m.complexity, 1)
                 if !f.selections.is_empty() {
-                    let sub = measure_selections(doc, f.selections, depth + 1, visited, mut errors)
+                    let sub = measure_selections(doc, f.selections, depth + 1, mut memo, mut errors)
                     if sub.depth > m.depth { m.depth = sub.depth }
-                    m.complexity = m.complexity + sub.complexity
+                    m.complexity = sat_add(m.complexity, sub.complexity)
                 } else if depth > m.depth {
                     m.depth = depth
                 }
             },
             .Spread(name, _dirs) => {
-                if visited.contains(name) {
-                    errors.push(gql_error("fragment cycle detected through '${name}'", "GRAPHQL_VALIDATION_FAILED"))
-                } else {
-                    match find_fragment(doc, name) {
-                        .Some(frag) => {
-                            let next = visited.clone()
-                            next.push(name.clone())
-                            let sub = measure_selections(doc, frag.selections, depth, next, mut errors)
-                            if sub.depth > m.depth { m.depth = sub.depth }
-                            m.complexity = m.complexity + sub.complexity
-                        },
-                        .None => errors.push(gql_error("unknown fragment '${name}'", "GRAPHQL_VALIDATION_FAILED")),
-                    }
-                }
+                let sub = measure_fragment(doc, name, mut memo, mut errors)
+                let candidate = sat_add(depth, sub.depth)
+                if candidate > m.depth && sub.complexity > 0 { m.depth = candidate }
+                m.complexity = sat_add(m.complexity, sub.complexity)
             },
             .Inline(_cond, _dirs, sels) => {
-                let sub = measure_selections(doc, sels, depth, visited, mut errors)
+                let sub = measure_selections(doc, sels, depth, mut memo, mut errors)
                 if sub.depth > m.depth { m.depth = sub.depth }
-                m.complexity = m.complexity + sub.complexity
+                m.complexity = sat_add(m.complexity, sub.complexity)
             },
         }
     }
@@ -1431,12 +1791,17 @@ fn measure_selections(doc: Document, selections: Vec<Selection>, depth: u64, vis
 
 pub fn operation_depth(doc: Document, op: Operation) -> u64 {
     let errors = Vec.new<GqlError>()
-    measure_selections(doc, op.selections, 1, Vec.new<str>(), mut errors).depth
+    let memo = Vec.new<FragMeasure>()
+    measure_selections(doc, op.selections, 1, mut memo, mut errors).depth
 }
 
+// Expanded field count, saturating at a value far above any sane
+// limit instead of overflowing. Measured in time linear in the
+// document size, however fragments nest and repeat.
 pub fn operation_complexity(doc: Document, op: Operation) -> u64 {
     let errors = Vec.new<GqlError>()
-    measure_selections(doc, op.selections, 1, Vec.new<str>(), mut errors).complexity
+    let memo = Vec.new<FragMeasure>()
+    measure_selections(doc, op.selections, 1, mut memo, mut errors).complexity
 }
 
 fn validate_directives(directives: Vec<Directive>, mut errors: Vec<GqlError>, mut used_vars: Vec<str>) {
@@ -1477,7 +1842,7 @@ fn condition_applies(schema: Schema, condition: str, type_name: str) -> bool {
     false
 }
 
-fn validate_selections(schema: Schema, doc: Document, type_name: str, selections: Vec<Selection>, visited: Vec<str>, mut errors: Vec<GqlError>, mut used_vars: Vec<str>) {
+fn validate_selections(schema: Schema, doc: Document, type_name: str, selections: Vec<Selection>, visited: Vec<str>, mut done: Vec<str>, mut errors: Vec<GqlError>, mut used_vars: Vec<str>) {
     for sel in selections {
         match sel {
             .Field(f) => {
@@ -1518,7 +1883,7 @@ fn validate_selections(schema: Schema, doc: Document, type_name: str, selections
                                     if f.selections.is_empty() {
                                         errors.push(error_at("field '${f.name}' of type '${fd.type_name}' requires a selection set", "GRAPHQL_VALIDATION_FAILED", f.line, f.column))
                                     } else {
-                                        validate_selections(schema, doc, base, f.selections, visited, mut errors, mut used_vars)
+                                        validate_selections(schema, doc, base, f.selections, visited, mut done, mut errors, mut used_vars)
                                     }
                                 } else if !f.selections.is_empty() {
                                     errors.push(error_at("field '${f.name}' of type '${fd.type_name}' must not have a selection set", "GRAPHQL_VALIDATION_FAILED", f.line, f.column))
@@ -1532,17 +1897,23 @@ fn validate_selections(schema: Schema, doc: Document, type_name: str, selections
                 validate_directives(dirs, mut errors, mut used_vars)
                 if visited.contains(name) {
                     errors.push(gql_error("fragment cycle detected through '${name}'", "GRAPHQL_VALIDATION_FAILED"))
+                } else if done.contains(name) {
+                    // Already validated once against its (fixed) type
+                    // condition, including its variables. Re-validating
+                    // every spread is what makes doubling fragments
+                    // exponential; the first pass covers all spreads.
                 } else {
                     match find_fragment(doc, name) {
                         .None => errors.push(gql_error("unknown fragment '${name}'", "GRAPHQL_VALIDATION_FAILED")),
                         .Some(frag) => {
+                            done.push(name.clone())
                             validate_directives(frag.directives, mut errors, mut used_vars)
                             if schema.find_type(frag.type_condition).is_none() {
                                 errors.push(gql_error("fragment '${name}' is on unknown type '${frag.type_condition}'", "GRAPHQL_VALIDATION_FAILED"))
                             } else {
                                 let next = visited.clone()
                                 next.push(name.clone())
-                                validate_selections(schema, doc, frag.type_condition, frag.selections, next, mut errors, mut used_vars)
+                                validate_selections(schema, doc, frag.type_condition, frag.selections, next, mut done, mut errors, mut used_vars)
                             }
                         },
                     }
@@ -1554,7 +1925,7 @@ fn validate_selections(schema: Schema, doc: Document, type_name: str, selections
                     errors.push(gql_error("inline fragment is on unknown type '${condition}'", "GRAPHQL_VALIDATION_FAILED"))
                 } else {
                     let next_type = if condition.is_empty() { type_name.clone() } else { condition.clone() }
-                    validate_selections(schema, doc, next_type, sels, visited, mut errors, mut used_vars)
+                    validate_selections(schema, doc, next_type, sels, visited, mut done, mut errors, mut used_vars)
                 }
             },
         }
@@ -1589,7 +1960,8 @@ pub fn validate(schema: Schema, doc: Document, operation_name: str, lim: Limits)
         return errors
     }
     let measure_errors = Vec.new<GqlError>()
-    let m = measure_selections(doc, op.selections, 1, Vec.new<str>(), mut measure_errors)
+    let memo = Vec.new<FragMeasure>()
+    let m = measure_selections(doc, op.selections, 1, mut memo, mut measure_errors)
     for e in measure_errors { errors.push(e.clone()) }
     if lim.max_depth > 0 && m.depth > lim.max_depth {
         errors.push(gql_error("query depth ${m.depth} exceeds the maximum depth of ${lim.max_depth}", "DEPTH_LIMIT_EXCEEDED"))
@@ -1599,7 +1971,13 @@ pub fn validate(schema: Schema, doc: Document, operation_name: str, lim: Limits)
     }
     let used_vars = Vec.new<str>()
     validate_directives(op.directives, mut errors, mut used_vars)
-    validate_selections(schema, doc, root, op.selections, Vec.new<str>(), mut errors, mut used_vars)
+    for vd in op.variables {
+        for d in vd.directives {
+            errors.push(gql_error("directive '@${d.name}' on variable '$${vd.name}' is not supported; refusing to drop it silently", "GRAPHQL_VALIDATION_FAILED"))
+        }
+    }
+    let validated_fragments = Vec.new<str>()
+    validate_selections(schema, doc, root, op.selections, Vec.new<str>(), mut validated_fragments, mut errors, mut used_vars)
     for v in used_vars {
         let defined = false
         for vd in op.variables {
@@ -1628,7 +2006,152 @@ struct Exec {
     variables: Value
     resolvers: Resolvers
     context: Value
+    authz: Authz
     errors: Vec<GqlError>
+}
+
+// ---------- per-field authorization ----------
+
+fn context_strings(context: Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match context.get(key) {
+        .Text(v) => out.push(v.clone()),
+        .List(items) => {
+            for item in items {
+                match item {
+                    .Text(v) => out.push(v.clone()),
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+// Roles/scopes are read from the context value: "roles"/"role" and
+// "scopes"/"scope" at the top level or nested under "auth", each a
+// string or a list of strings.
+fn context_grants(context: Value, plural: str, singular: str) -> Vec<str> {
+    let out = context_strings(context, plural)
+    for v in context_strings(context, singular) { out.push(v.clone()) }
+    let auth = context.get("auth")
+    for v in context_strings(auth, plural) { out.push(v.clone()) }
+    for v in context_strings(auth, singular) { out.push(v.clone()) }
+    out
+}
+
+fn context_authenticated(context: Value) -> bool {
+    match context.get("authenticated") {
+        .Bool(b) => if b { return true },
+        _ => {},
+    }
+    match context.get("auth").get("authenticated") {
+        .Bool(b) => if b { return true },
+        _ => {},
+    }
+    if !context.get("user").is_null() && context.has("user") { return true }
+    if !context.get("subject").is_null() && context.has("subject") { return true }
+    if !context_grants(context, "roles", "role").is_empty() { return true }
+    if !context_grants(context, "scopes", "scope").is_empty() { return true }
+    false
+}
+
+fn auth_directive_allows(d: Directive, context: Value) -> bool {
+    if d.args.is_empty() {
+        return context_authenticated(context)
+    }
+    for a in d.args {
+        if a.name == "role" {
+            let wanted = coerce_input(a.value, Value.Null).as_text()
+            if !context_grants(context, "roles", "role").contains(wanted) { return false }
+        } else if a.name == "roles" {
+            let grants = context_grants(context, "roles", "role")
+            let any = false
+            match coerce_input(a.value, Value.Null) {
+                .List(items) => {
+                    for item in items {
+                        if grants.contains(item.as_text()) { any = true }
+                    }
+                },
+                _ => {},
+            }
+            if !any { return false }
+        } else if a.name == "scope" {
+            let wanted = coerce_input(a.value, Value.Null).as_text()
+            let grants = context_grants(context, "scopes", "scope")
+            for r in context_grants(context, "roles", "role") { grants.push(r.clone()) }
+            if !grants.contains(wanted) { return false }
+        } else if a.name == "scopes" {
+            let grants = context_grants(context, "scopes", "scope")
+            for r in context_grants(context, "roles", "role") { grants.push(r.clone()) }
+            let any = false
+            match coerce_input(a.value, Value.Null) {
+                .List(items) => {
+                    for item in items {
+                        if grants.contains(item.as_text()) { any = true }
+                    }
+                },
+                _ => {},
+            }
+            if !any { return false }
+        } else {
+            // An @auth argument this package does not understand
+            // (only reachable through the builder API; SDL is checked
+            // at parse time) denies rather than being ignored.
+            return false
+        }
+    }
+    true
+}
+
+// All @auth directives governing a field: on the field definition
+// (interface directives already merged in by field_def_for), on the
+// concrete type, on the type the field was collected through, and
+// on interfaces the concrete type implements.
+fn field_auth_directives(schema: Schema, concrete_type: str, collected_type: str, fd: FieldDef) -> Vec<Directive> {
+    let out = Vec.new<Directive>()
+    for d in fd.directives {
+        if d.name == "auth" { out.push(d.clone()) }
+    }
+    for type_name in [concrete_type.clone(), collected_type.clone()] {
+        match schema.find_type(type_name) {
+            .Some(td) => {
+                for d in td.directives {
+                    if d.name == "auth" { out.push(d.clone()) }
+                }
+                for iface in td.interfaces {
+                    match schema.find_type(iface) {
+                        .Some(it) => {
+                            for d in it.directives {
+                                if d.name == "auth" { out.push(d.clone()) }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+fn field_authorized(ex: Exec, concrete_type: str, collected_type: str, fd: FieldDef, args: Value) -> bool {
+    if fd.name == "__typename" { return true }
+    let policies = field_auth_directives(ex.schema, concrete_type, collected_type, fd)
+    for d in policies {
+        if !auth_directive_allows(d, ex.context) { return false }
+    }
+    let hook_allows = false
+    for handler in ex.authz.handlers {
+        if !handler(ex.context, concrete_type, fd.name, args) { return false }
+        hook_allows = true
+    }
+    if ex.authz.deny_by_default && policies.is_empty() && !hook_allows {
+        return false
+    }
+    true
 }
 
 fn directives_allow(directives: Vec<Directive>, variables: Value) -> bool {
@@ -1665,7 +2188,7 @@ fn merge_field(mut ex: Exec, mut grouped: Vec<(Field, str)>, f: Field, field_typ
     grouped.push((f.clone(), field_type.clone()))
 }
 
-fn collect_fields(mut ex: Exec, type_name: str, selections: Vec<Selection>, visited: Vec<str>) -> Vec<(Field, str)> {
+fn collect_fields(mut ex: Exec, type_name: str, selections: Vec<Selection>, visited: Vec<str>, mut expanded: Vec<str>) -> Vec<(Field, str)> {
     let grouped = Vec.new<(Field, str)>()
     for sel in selections {
         match sel {
@@ -1677,12 +2200,21 @@ fn collect_fields(mut ex: Exec, type_name: str, selections: Vec<Selection>, visi
             .Spread(name, dirs) => {
                 if !directives_allow(dirs, ex.variables) { continue }
                 if visited.contains(name) { continue }
+                // A fragment already expanded into this selection set
+                // would only merge the same fields again; skipping
+                // repeats keeps doubling fragments linear even when
+                // complexity limits are disabled. A spread that was
+                // skipped by @skip/@include or whose type condition
+                // did not apply is not marked, so a later applicable
+                // spread still expands.
+                if expanded.contains(name) { continue }
                 match find_fragment(ex.doc, name) {
                     .Some(frag) => {
                         if directives_allow(frag.directives, ex.variables) && condition_applies(ex.schema, frag.type_condition, type_name) {
+                            expanded.push(name.clone())
                             let next = visited.clone()
                             next.push(name.clone())
-                            let inner = collect_fields(mut ex, frag.type_condition, frag.selections, next)
+                            let inner = collect_fields(mut ex, frag.type_condition, frag.selections, next, mut expanded)
                             for pair in inner {
                                 merge_field(mut ex, mut grouped, pair.0, pair.1)
                             }
@@ -1695,7 +2227,7 @@ fn collect_fields(mut ex: Exec, type_name: str, selections: Vec<Selection>, visi
                 if !directives_allow(dirs, ex.variables) { continue }
                 if condition_applies(ex.schema, condition, type_name) {
                     let inner_type = if condition.is_empty() { type_name.clone() } else { condition.clone() }
-                    let inner = collect_fields(mut ex, inner_type, sels, visited)
+                    let inner = collect_fields(mut ex, inner_type, sels, visited, mut expanded)
                     for pair in inner {
                         merge_field(mut ex, mut grouped, pair.0, pair.1)
                     }
@@ -1877,7 +2409,8 @@ fn complete_value(mut ex: Exec, type_name: str, value: Value, selections: Vec<Se
 }
 
 fn execute_selection_set(mut ex: Exec, type_name: str, parent: Value, selections: Vec<Selection>, path: Vec<Value>) -> Completed {
-    let fields = collect_fields(mut ex, type_name, selections, Vec.new<str>())
+    let expanded = Vec.new<str>()
+    let fields = collect_fields(mut ex, type_name, selections, Vec.new<str>(), mut expanded)
     let pairs = Vec.new<(str, Value)>()
     for pair in fields {
         let f = pair.0
@@ -1894,6 +2427,12 @@ fn execute_selection_set(mut ex: Exec, type_name: str, parent: Value, selections
             },
         }
         let args = resolve_arguments(fd, f, ex.variables)
+        if !field_authorized(ex, type_name, field_type, fd, args) {
+            ex.errors.push(error_path("not authorized to access field '${type_name}.${f.name}'", "FORBIDDEN", field_path.clone()))
+            if is_non_null(fd.type_name) { return bubbled() }
+            pairs.push((key, .Null))
+            continue
+        }
         let raw: Value = Value.Null
         let failed = false
         if f.name == "__typename" {
@@ -1966,6 +2505,13 @@ fn coerce_variables(op: Operation, provided: Value) -> Result<Value, Vec<GqlErro
 }
 
 pub fn execute(schema: Schema, doc: Document, root: Value, variables: Value, operation_name: str, resolvers: Resolvers, context: Value, lim: Limits) -> Response {
+    execute_with_authz(schema, doc, root, variables, operation_name, resolvers, context, lim, Authz.new())
+}
+
+// Like execute, with a per-field authorization hook and optional
+// deny-by-default mode. @auth directives in the schema are enforced
+// by every entry point, with or without a hook.
+pub fn execute_with_authz(schema: Schema, doc: Document, root: Value, variables: Value, operation_name: str, resolvers: Resolvers, context: Value, lim: Limits, authz: Authz) -> Response {
     let op = match select_operation(doc, operation_name) {
         .Ok(v) => v,
         .Err(e) => return request_error([e]),
@@ -1981,16 +2527,20 @@ pub fn execute(schema: Schema, doc: Document, root: Value, variables: Value, ope
     if !directives_allow(op.directives, vars) {
         return Response { data: .Object(Vec.new<(str, Value)>()), has_data: true, errors: Vec.new<GqlError>() }
     }
-    let ex = Exec { schema: schema.clone(), doc: doc.clone(), variables: vars, resolvers: resolvers.clone(), context: context.clone(), errors: Vec.new<GqlError>() }
+    let ex = Exec { schema: schema.clone(), doc: doc.clone(), variables: vars, resolvers: resolvers.clone(), context: context.clone(), authz: authz.clone(), errors: Vec.new<GqlError>() }
     let root_type = root_type_for(schema, op.kind)
     let done = execute_selection_set(mut ex, root_type, root, op.selections, Vec.new<Value>())
     Response { data: done.value, has_data: true, errors: ex.errors.clone() }
 }
 
 pub fn execute_query(schema: Schema, query: str, root: Value, variables: Value, operation_name: str, resolvers: Resolvers, context: Value, lim: Limits) -> Response {
+    execute_query_with_authz(schema, query, root, variables, operation_name, resolvers, context, lim, Authz.new())
+}
+
+pub fn execute_query_with_authz(schema: Schema, query: str, root: Value, variables: Value, operation_name: str, resolvers: Resolvers, context: Value, lim: Limits, authz: Authz) -> Response {
     match parse_document(query) {
         .Err(e) => request_error([e]),
-        .Ok(doc) => execute(schema, doc, root, variables, operation_name, resolvers, context, lim),
+        .Ok(doc) => execute_with_authz(schema, doc, root, variables, operation_name, resolvers, context, lim, authz),
     }
 }
 
@@ -2007,6 +2557,17 @@ pub fn execute_json(schema: Schema, query: str, root: Value, variables_json: str
     response_json(execute_query(schema, query, root, variables, operation_name, resolvers, context, lim))
 }
 
+pub fn execute_json_with_authz(schema: Schema, query: str, root: Value, variables_json: str, operation_name: str, resolvers: Resolvers, context: Value, lim: Limits, authz: Authz) -> str {
+    let variables = Value.Object(Vec.new<(str, Value)>())
+    if !variables_json.trim().is_empty() {
+        match parse_json(variables_json) {
+            .Ok(v) => variables = v,
+            .Err(message) => return response_json(request_error([gql_error("variables are not valid JSON: ${message}", "BAD_USER_INPUT")])),
+        }
+    }
+    response_json(execute_query_with_authz(schema, query, root, variables, operation_name, resolvers, context, lim, authz))
+}
+
 // ---------- introspection values ----------
 
 fn kind_name(kind: str) -> str {
@@ -2019,13 +2580,31 @@ fn kind_name(kind: str) -> str {
 }
 
 fn type_ref_value(schema: Schema, type_name: str) -> Value {
+    type_ref_value_depth(schema, type_name, 0)
+}
+
+fn type_ref_value_depth(schema: Schema, type_name: str, depth: u64) -> Value {
+    if depth > MAX_NESTING {
+        return obj([
+            ("kind", text("SCALAR")),
+            ("name", text(base_type(type_name))),
+            ("description", .Null),
+            ("ofType", .Null),
+            ("fields", .Null),
+            ("interfaces", .Null),
+            ("possibleTypes", .Null),
+            ("enumValues", .Null),
+            ("inputFields", .Null),
+            ("specifiedByURL", .Null),
+        ])
+    }
     let t = type_name.trim()
     if t.ends_with("!") {
         return obj([
             ("kind", text("NON_NULL")),
             ("name", .Null),
             ("description", .Null),
-            ("ofType", type_ref_value(schema, t[0..t.len() - 1].clone())),
+            ("ofType", type_ref_value_depth(schema, t[0..t.len() - 1].clone(), depth + 1)),
             ("fields", .Null),
             ("interfaces", .Null),
             ("possibleTypes", .Null),
@@ -2039,7 +2618,7 @@ fn type_ref_value(schema: Schema, type_name: str) -> Value {
             ("kind", text("LIST")),
             ("name", .Null),
             ("description", .Null),
-            ("ofType", type_ref_value(schema, t[1..t.len() - 1].clone())),
+            ("ofType", type_ref_value_depth(schema, t[1..t.len() - 1].clone(), depth + 1)),
             ("fields", .Null),
             ("interfaces", .Null),
             ("possibleTypes", .Null),
@@ -2076,27 +2655,43 @@ fn type_ref_value(schema: Schema, type_name: str) -> Value {
     }
 }
 
+fn deprecation(directives: Vec<Directive>) -> (bool, Value) {
+    for d in directives {
+        if d.name == "deprecated" {
+            for a in d.args {
+                if a.name == "reason" {
+                    return (true, text(coerce_input(a.value, Value.Null).as_text()))
+                }
+            }
+            return (true, text("No longer supported"))
+        }
+    }
+    (false, Value.Null)
+}
+
 fn input_value_value(schema: Schema, ad: ArgDef) -> Value {
+    let dep = deprecation(ad.directives)
     obj([
         ("name", text(ad.name)),
         ("description", if ad.description.is_empty() { .Null } else { text(ad.description) }),
         ("type", type_ref_value(schema, ad.type_name)),
         ("defaultValue", if ad.has_default { text(value_json(ad.default)) } else { .Null }),
-        ("isDeprecated", boolean(false)),
-        ("deprecationReason", .Null),
+        ("isDeprecated", boolean(dep.0)),
+        ("deprecationReason", dep.1),
     ])
 }
 
 fn field_value(schema: Schema, fd: FieldDef) -> Value {
     let args = Vec.new<Value>()
     for ad in fd.args { args.push(input_value_value(schema, ad)) }
+    let dep = deprecation(fd.directives)
     obj([
         ("name", text(fd.name)),
         ("description", if fd.description.is_empty() { .Null } else { text(fd.description) }),
         ("args", .List(args)),
         ("type", type_ref_value(schema, fd.type_name)),
-        ("isDeprecated", boolean(false)),
-        ("deprecationReason", .Null),
+        ("isDeprecated", boolean(dep.0)),
+        ("deprecationReason", dep.1),
     ])
 }
 
@@ -2119,20 +2714,28 @@ fn type_value(schema: Schema, td: TypeDef) -> Value {
                     has = true
                 }
             }
-            items.push(input_value_value(schema, ArgDef { name: fd.name.clone(), type_name: fd.type_name.clone(), default: dflt, has_default: has, description: fd.description.clone() }))
+            items.push(input_value_value(schema, ArgDef { name: fd.name.clone(), type_name: fd.type_name.clone(), default: dflt, has_default: has, description: fd.description.clone(), directives: fd.directives.clone() }))
         }
         input_fields = .List(items)
     }
     let enum_values = Value.Null
     if td.kind == "enum" {
         let items = Vec.new<Value>()
-        for v in td.enum_values {
+        let vi: u64 = 0
+        loop {
+            if vi >= td.enum_values.len() { break }
+            let dep = if vi < td.enum_directives.len() {
+                deprecation(td.enum_directives[vi])
+            } else {
+                (false, Value.Null)
+            }
             items.push(obj([
-                ("name", text(v)),
+                ("name", text(td.enum_values[vi])),
                 ("description", .Null),
-                ("isDeprecated", boolean(false)),
-                ("deprecationReason", .Null),
+                ("isDeprecated", boolean(dep.0)),
+                ("deprecationReason", dep.1),
             ]))
+            vi = vi + 1
         }
         enum_values = .List(items)
     }
@@ -2176,8 +2779,21 @@ fn type_value(schema: Schema, td: TypeDef) -> Value {
         ("enumValues", enum_values),
         ("inputFields", input_fields),
         ("ofType", .Null),
-        ("specifiedByURL", .Null),
+        ("specifiedByURL", specified_by_url(td)),
     ])
+}
+
+fn specified_by_url(td: TypeDef) -> Value {
+    for d in td.directives {
+        if d.name == "specifiedBy" {
+            for a in d.args {
+                if a.name == "url" {
+                    return text(coerce_input(a.value, Value.Null).as_text())
+                }
+            }
+        }
+    }
+    Value.Null
 }
 
 fn directive_value(schema: Schema, name: str, description: str) -> Value {
@@ -2360,6 +2976,9 @@ pub fn response_json(r: Response) -> str {
 }
 
 pub fn parse_json(source: str) -> Result<Value, str> {
+    if source.len() > MAX_DOCUMENT_BYTES {
+        return .Err("JSON input exceeds the maximum size of ${MAX_DOCUMENT_BYTES} bytes")
+    }
     let p = Parser.new(source)
     let v = json_value(mut p)
     p.skip_json()
@@ -2377,11 +2996,13 @@ fn json_value(mut p: Parser) -> Value {
     p.skip_json()
     let b = p.peek()
     if b == 123 {
+        if !p.enter() { return .Null }
         p.pos = p.pos + 1
         let pairs = Vec.new<(str, Value)>()
         p.skip_json()
         if p.peek() == 125 {
             p.pos = p.pos + 1
+            p.leave()
             return .Object(pairs)
         }
         loop {
@@ -2411,14 +3032,17 @@ fn json_value(mut p: Parser) -> Value {
             p.fail("expected ',' or '}' in object")
             break
         }
+        p.leave()
         return .Object(pairs)
     }
     if b == 91 {
+        if !p.enter() { return .Null }
         p.pos = p.pos + 1
         let items = Vec.new<Value>()
         p.skip_json()
         if p.peek() == 93 {
             p.pos = p.pos + 1
+            p.leave()
             return .List(items)
         }
         loop {
@@ -2435,6 +3059,7 @@ fn json_value(mut p: Parser) -> Value {
             p.fail("expected ',' or ']' in array")
             break
         }
+        p.leave()
         return .List(items)
     }
     if b == 34 { return .Text(p.string()) }
