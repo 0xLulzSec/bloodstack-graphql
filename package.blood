@@ -1,0 +1,7 @@
+/// GraphQL in pure Blood: query parsing, SDL and builder schemas, resolver execution, introspection, structured errors, and depth and complexity limits.
+Package {
+    name: "bloodstack_graphql"
+    version: "0.1.0"
+    caps: []
+    deps: []
+}

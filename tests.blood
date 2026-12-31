@@ -1,0 +1,357 @@
+namespace bloodstack_graphql
+
+fn test_schema() -> Schema {
+    let r = parse_schema("
+        enum Role { ADMIN MEMBER }
+        interface Node { id: ID! }
+        type User implements Node {
+            id: ID!
+            name: String!
+            role: Role!
+            score: Float
+            friends(first: Int = 2): [User!]!
+        }
+        type Post { id: ID! title: String! author: User }
+        union SearchResult = User | Post
+        input UserFilter { role: Role limit: Int = 5 }
+        type Query {
+            user(id: ID!): User
+            users(filter: UserFilter): [User!]!
+            node(id: ID!): Node
+            search(text: String!): [SearchResult!]!
+            greeting(name: String = \"world\"): String!
+            boom: String
+            strict: String!
+        }
+        type Mutation {
+            rename(id: ID!, name: String!): User
+        }
+    ")
+    match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+}
+
+fn ana() -> Value {
+    obj([("id", text("1")), ("name", text("Ana")), ("role", text("ADMIN")), ("score", float(9.5)), ("friends", .List(Vec.new<Value>()))])
+}
+
+fn budi() -> Value {
+    obj([("id", text("2")), ("name", text("Budi")), ("role", text("MEMBER")), ("score", int(7)), ("friends", .List([ana()]))])
+}
+
+fn resolve_user_t(parent: Value, args: Value, context: Value) -> Result<Value, str> {
+    let wanted = args.get("id").as_text()
+    for user in match context.get("users") { .List(xs) => xs, _ => Vec.new<Value>() } {
+        if user.get("id").as_text() == wanted { return .Ok(user.clone()) }
+    }
+    .Err("no user with id ${wanted}")
+}
+
+fn resolve_greeting_t(parent: Value, args: Value, context: Value) -> Result<Value, str> {
+    let name = args.get("name").as_text()
+    .Ok(text("hello ${name}"))
+}
+
+fn resolve_boom_t(parent: Value, args: Value, context: Value) -> Result<Value, str> {
+    .Err("it broke")
+}
+
+fn resolve_rename_t(parent: Value, args: Value, context: Value) -> Result<Value, str> {
+    .Ok(obj([("id", args.get("id")), ("name", args.get("name")), ("role", text("MEMBER")), ("friends", .List(Vec.new<Value>()))]))
+}
+
+fn run(query: str) -> str {
+    run_vars(query, "")
+}
+
+fn run_vars(query: str, variables_json: str) -> str {
+    let post = obj([("__typename", text("Post")), ("id", text("p1")), ("title", text("Hello")), ("author", ana())])
+    let user_typed = obj([("__typename", text("User")), ("id", text("1")), ("name", text("Ana")), ("role", text("ADMIN")), ("friends", .List(Vec.new<Value>()))])
+    let root = obj([
+        ("users", .List([ana(), budi()])),
+        ("node", ana()),
+        ("search", .List([user_typed, post])),
+        ("strict", .Null),
+    ])
+    let context = obj([("users", .List([ana(), budi()]))])
+    let resolvers = Resolvers.new()
+    resolvers.add("Query", "user", resolve_user_t)
+    resolvers.add("Query", "greeting", resolve_greeting_t)
+    resolvers.add("Query", "boom", resolve_boom_t)
+    resolvers.add("Query", "strict", resolve_boom_t)
+    resolvers.add("Mutation", "rename", resolve_rename_t)
+    execute_json(test_schema(), query, root, variables_json, "", resolvers, context, default_limits())
+}
+
+// ---------- parsing ----------
+
+test "parse shorthand, alias, arguments, and nesting" {
+    let r = parse_document("{ me: user(id: \"1\") { name friends(first: 3) { name } } }")
+    assert r is .Ok(doc) && doc.operations.len() == 1
+    let doc = match r { .Ok(v) => v, .Err(_) => Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() } }
+    assert doc.operations[0].kind == "query"
+    match doc.operations[0].selections[0] {
+        .Field(f) => {
+            assert f.alias == "me"
+            assert f.name == "user"
+            assert f.args.len() == 1
+            assert f.selections.len() == 2
+        },
+        _ => assert false,
+    }
+}
+
+test "parse variables, defaults, directives, and fragments" {
+    let src = "query Q($$id: ID!, $$n: Int = 3) @include(if: true) { user(id: $$id) { ...Bits } } fragment Bits on User { name }"
+    let r = parse_document(src)
+    let doc = match r { .Ok(v) => v, .Err(_) => Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() } }
+    assert doc.operations[0].name == "Q"
+    assert doc.operations[0].variables.len() == 2
+    assert doc.operations[0].variables[1].has_default
+    assert doc.fragments.len() == 1
+    assert doc.fragments[0].type_condition == "User"
+}
+
+test "parse literal values of every kind" {
+    let r = parse_document("{ f(a: 1, b: -2.5e3, c: \"x\\n\\u0041\", d: true, e: null, g: SOME_ENUM, h: [1, 2], i: { k: \"v\" }) }")
+    assert r is .Ok(_)
+    assert run("{ greeting(name: \"Ana\") }") == "{\"data\":{\"greeting\":\"hello Ana\"}}"
+}
+
+test "parse errors carry line and column" {
+    let r = parse_document("{\n  user(id: ) { name }\n}")
+    match r {
+        .Err(e) => {
+            assert e.code == "GRAPHQL_PARSE_FAILED"
+            assert e.line == 2
+            assert e.column > 1
+        },
+        .Ok(_) => assert false,
+    }
+    assert parse_document("") is .Err(_)
+    assert parse_document("{ }") is .Err(_)
+    assert parse_document("type User { id: ID }") is .Err(_)
+    assert parse_document("{ f(a: 01) }") is .Err(_)
+    assert parse_document("{ ...on }") is .Err(_)
+}
+
+test "comments and commas are insignificant" {
+    assert run("# a note\n{ greeting, }") == "{\"data\":{\"greeting\":\"hello world\"}}"
+}
+
+test "block strings" {
+    assert run("{ greeting(name: \"\"\"Ana\"\"\") }") == "{\"data\":{\"greeting\":\"hello Ana\"}}"
+}
+
+// ---------- schema definition ----------
+
+test "sdl schema roots, enums, interfaces, unions, inputs" {
+    let s = test_schema()
+    assert s.query_type == "Query"
+    assert s.mutation_type == "Mutation"
+    assert s.find_type("Role").is_some()
+    assert s.find_type("SearchResult").is_some()
+    assert s.find_type("UserFilter").is_some()
+    let user = match s.find_type("User") { .Some(v) => v, .None => scalar_type("x") }
+    assert user.interfaces.contains("Node")
+}
+
+test "sdl schema block names custom roots" {
+    let r = parse_schema("schema { query: Root mutation: Ops } type Root { ok: Boolean } type Ops { go: Boolean }")
+    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    assert s.query_type == "Root"
+    assert s.mutation_type == "Ops"
+}
+
+test "builder schema executes" {
+    let s = Schema.new("Query")
+    s.add(object_type("Query", [field("answer", "Int!")]))
+    let root = obj([("answer", int(42))])
+    let out = execute_json(s, "{ answer }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert out == "{\"data\":{\"answer\":42}}"
+}
+
+test "type reference helpers" {
+    assert base_type("[User!]!") == "User"
+    assert is_list_type("[User!]!")
+    assert is_non_null("[User!]!")
+    assert !is_list_type("User!")
+    assert !is_non_null("User")
+}
+
+// ---------- execution ----------
+
+test "fields, alias, and default resolution" {
+    assert run("{ users { name role } }") == "{\"data\":{\"users\":[{\"name\":\"Ana\",\"role\":\"ADMIN\"},{\"name\":\"Budi\",\"role\":\"MEMBER\"}]}}"
+    assert run("{ people: users { name } }") == "{\"data\":{\"people\":[{\"name\":\"Ana\"},{\"name\":\"Budi\"}]}}"
+}
+
+test "resolver with argument and context" {
+    assert run("{ user(id: \"2\") { name friends { name } } }") == "{\"data\":{\"user\":{\"name\":\"Budi\",\"friends\":[{\"name\":\"Ana\"}]}}}"
+}
+
+test "variables, variable defaults, and input objects" {
+    assert run_vars("query ($$id: ID!) { user(id: $$id) { name } }", "{\"id\": \"1\"}") == "{\"data\":{\"user\":{\"name\":\"Ana\"}}}"
+    assert run("query ($$name: String = \"Budi\") { greeting(name: $$name) }") == "{\"data\":{\"greeting\":\"hello Budi\"}}"
+    assert run("{ users(filter: { role: ADMIN, limit: 1 }) { name } }").contains("\"name\":\"Ana\"")
+}
+
+test "required variable not provided is a request error" {
+    let out = run_vars("query ($$id: ID!) { user(id: $$id) { name } }", "{}")
+    assert !out.contains("\"data\"")
+    assert out.contains("BAD_USER_INPUT")
+}
+
+test "fragments, inline fragments, and field merging" {
+    let q = "{ user(id: \"2\") { ...Bits name ... on User { role } } } fragment Bits on User { id name }"
+    assert run(q) == "{\"data\":{\"user\":{\"id\":\"2\",\"name\":\"Budi\",\"role\":\"MEMBER\"}}}"
+}
+
+test "skip and include directives" {
+    assert run("{ greeting @skip(if: true) users { name } }").contains("\"users\"")
+    assert !run("{ greeting @skip(if: true) }").contains("greeting")
+    assert run("query ($$show: Boolean!) { greeting @include(if: $$show) }").contains("errors")
+    assert run_vars("query ($$show: Boolean!) { greeting @include(if: $$show) }", "{\"show\": false}") == "{\"data\":{}}"
+}
+
+test "interface and union resolution through __typename" {
+    assert run("{ node(id: \"1\") { id ... on User { name } } }") == "{\"data\":{\"node\":{\"id\":\"1\",\"name\":\"Ana\"}}}"
+    let out = run("{ search(text: \"x\") { __typename ... on User { name } ... on Post { title } } }")
+    assert out == "{\"data\":{\"search\":[{\"__typename\":\"User\",\"name\":\"Ana\"},{\"__typename\":\"Post\",\"title\":\"Hello\"}]}}"
+}
+
+test "mutation executes against the mutation root" {
+    assert run("mutation { rename(id: \"9\", name: \"Citra\") { id name } }") == "{\"data\":{\"rename\":{\"id\":\"9\",\"name\":\"Citra\"}}}"
+}
+
+test "named operation selection" {
+    let doc = "query A { greeting } query B { users { name } }"
+    let root = obj([("users", .List([ana()]))])
+    let resolvers = Resolvers.new()
+    resolvers.add("Query", "greeting", resolve_greeting_t)
+    let out = execute_json(test_schema(), doc, root, "", "B", resolvers, .Null, default_limits())
+    assert out == "{\"data\":{\"users\":[{\"name\":\"Ana\"}]}}"
+    let ambiguous = execute_json(test_schema(), doc, root, "", "", resolvers, .Null, default_limits())
+    assert ambiguous.contains("GRAPHQL_VALIDATION_FAILED")
+    assert !ambiguous.contains("\"data\"")
+}
+
+test "scalar coercion rules" {
+    assert run("{ users { score } }") == "{\"data\":{\"users\":[{\"score\":9.5},{\"score\":7.0}]}}"
+    let s = Schema.new("Query")
+    s.add(object_type("Query", [field("n", "Int"), field("id", "ID")]))
+    let root = obj([("n", float(2.5)), ("id", int(7))])
+    let out = execute_json(s, "{ n id }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert out.contains("\"n\":null")
+    assert out.contains("\"id\":\"7\"")
+    assert out.contains("SCALAR_COERCION_FAILED")
+}
+
+// ---------- errors ----------
+
+test "field error keeps partial data with path and code" {
+    let out = run("{ boom greeting }")
+    assert out.contains("\"boom\":null")
+    assert out.contains("\"greeting\":\"hello world\"")
+    assert out.contains("\"message\":\"it broke\"")
+    assert out.contains("\"path\":[\"boom\"]")
+    assert out.contains("\"code\":\"FIELD_ERROR\"")
+}
+
+test "non-null field error bubbles to null data" {
+    let out = run("{ strict greeting }")
+    assert out.contains("\"data\":null")
+    assert out.contains("it broke")
+}
+
+test "validation errors are request errors without data" {
+    let out = run("{ nope }")
+    assert !out.contains("\"data\"")
+    assert out.contains("cannot query field 'nope' on type 'Query'")
+    assert out.contains("\"locations\"")
+    assert run("{ user { name } }").contains("requires argument 'id'")
+    assert run("{ user(id: \"1\", bogus: 2) { name } }").contains("unknown argument 'bogus'")
+    assert run("{ greeting { x } }").contains("must not have a selection set")
+    assert run("{ users }").contains("requires a selection set")
+    assert run("{ greeting @bogus }").contains("unknown directive '@bogus'")
+    assert run("query ($$unused: Int) { greeting }").contains("never used")
+    assert run("{ greeting(name: $$nope) }").contains("is not defined")
+}
+
+test "fragment cycles and unknown fragments are refused" {
+    let cyclic = "{ user(id: \"1\") { ...A } } fragment A on User { ...B } fragment B on User { ...A }"
+    assert run(cyclic).contains("fragment cycle")
+    assert run("{ user(id: \"1\") { ...Nope } }").contains("unknown fragment 'Nope'")
+}
+
+test "parse failure through execute_json is an error envelope" {
+    let out = run("{ user(id: ) }")
+    assert !out.contains("\"data\"")
+    assert out.contains("GRAPHQL_PARSE_FAILED")
+}
+
+// ---------- limits ----------
+
+test "depth limit" {
+    let deep = "{ users { friends { friends { friends { name } } } } }"
+    let root = obj([("users", .List([budi()]))])
+    let out = execute_json(test_schema(), deep, root, "", "", Resolvers.new(), .Null, limits(3, 1000))
+    assert out.contains("DEPTH_LIMIT_EXCEEDED")
+    assert !out.contains("\"data\"")
+    let ok = execute_json(test_schema(), deep, root, "", "", Resolvers.new(), .Null, limits(6, 1000))
+    assert ok.contains("\"data\"")
+}
+
+test "complexity limit counts expanded fragment fields" {
+    let q = "{ users { ...A ...A } } fragment A on User { name role score }"
+    let root = obj([("users", .List([ana()]))])
+    let out = execute_json(test_schema(), q, root, "", "", Resolvers.new(), .Null, limits(12, 5))
+    assert out.contains("COMPLEXITY_LIMIT_EXCEEDED")
+    let doc = match parse_document(q) { .Ok(v) => v, .Err(_) => Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() } }
+    assert operation_complexity(doc, doc.operations[0]) == 7
+    assert operation_depth(doc, doc.operations[0]) == 2
+}
+
+// ---------- introspection ----------
+
+test "typename anywhere" {
+    assert run("{ __typename users { __typename name } }") == "{\"data\":{\"__typename\":\"Query\",\"users\":[{\"__typename\":\"User\",\"name\":\"Ana\"},{\"__typename\":\"User\",\"name\":\"Budi\"}]}}"
+}
+
+test "type introspection with fields, args, and wrappers" {
+    let out = run("{ __type(name: \"User\") { name kind fields { name type { kind name ofType { kind name ofType { kind name } } } } } }")
+    assert out.contains("\"name\":\"User\",\"kind\":\"OBJECT\"")
+    assert out.contains("\"name\":\"friends\"")
+    assert out.contains("\"kind\":\"NON_NULL\"")
+    assert out.contains("\"kind\":\"LIST\"")
+    let args = run("{ __type(name: \"Query\") { fields { name args { name type { kind name } defaultValue } } } }")
+    assert args.contains("\"name\":\"greeting\"")
+    assert args.contains("defaultValue")
+    assert run("{ __type(name: \"Nope\") { name } }") == "{\"data\":{\"__type\":null}}"
+}
+
+test "schema introspection lists types, roots, and directives" {
+    let out = run("{ __schema { queryType { name } mutationType { name } types { name kind } directives { name locations } } }")
+    assert out.contains("\"queryType\":{\"name\":\"Query\"}")
+    assert out.contains("\"mutationType\":{\"name\":\"Mutation\"}")
+    assert out.contains("\"name\":\"Role\",\"kind\":\"ENUM\"")
+    assert out.contains("\"name\":\"skip\"")
+    assert out.contains("\"name\":\"include\"")
+    let enum_out = run("{ __type(name: \"Role\") { enumValues { name } } }")
+    assert enum_out == "{\"data\":{\"__type\":{\"enumValues\":[{\"name\":\"ADMIN\"},{\"name\":\"MEMBER\"}]}}}"
+}
+
+// ---------- JSON ----------
+
+test "json values round trip and variables parse" {
+    let r = parse_json("{\"a\": [1, 2.5, \"x\\u0041\", true, null]}")
+    let v = match r { .Ok(x) => x, .Err(_) => Value.Null }
+    assert value_json(v) == "{\"a\":[1,2.5,\"xA\",true,null]}"
+    assert parse_json("{nope}") is .Err(_)
+    assert parse_json("{} extra") is .Err(_)
+}
+
+test "invalid variables json is a request error" {
+    let out = run_vars("{ greeting }", "{nope}")
+    assert out.contains("BAD_USER_INPUT")
+    assert !out.contains("\"data\"")
+}

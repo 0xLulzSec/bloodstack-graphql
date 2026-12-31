@@ -1,0 +1,2450 @@
+namespace bloodstack_graphql
+
+// GraphQL execution in pure Blood: query parsing, schema definition
+// (builder and SDL), resolver execution, introspection, structured
+// errors, and depth / complexity limits. No network I/O of its own:
+// the caller hands in a query string plus variable values and gets a
+// response value or a JSON response string back.
+
+// ---------- values ----------
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Text(str)
+    List(Vec<Value>)
+    Object(Vec<(str, Value)>)
+}
+
+pub fn text(s: str) -> Value { .Text(s.clone()) }
+pub fn int(n: i64) -> Value { .Int(n) }
+pub fn float(f: f64) -> Value { .Float(f) }
+pub fn boolean(b: bool) -> Value { .Bool(b) }
+pub fn list(items: Vec<Value>) -> Value { .List(items.clone()) }
+pub fn obj(pairs: Vec<(str, Value)>) -> Value { .Object(pairs.clone()) }
+
+pub fn Value.get(v: Value, key: str) -> Value {
+    match v {
+        .Object(pairs) => {
+            for pair in pairs {
+                if pair.0 == key { return pair.1.clone() }
+            }
+            .Null
+        },
+        _ => .Null,
+    }
+}
+
+pub fn Value.has(v: Value, key: str) -> bool {
+    match v {
+        .Object(pairs) => {
+            for pair in pairs {
+                if pair.0 == key { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    match v { .Null => true, _ => false }
+}
+
+pub fn Value.as_text(v: Value) -> str {
+    match v {
+        .Text(s) => s.clone(),
+        .Int(n) => "${n}",
+        .Bool(b) => if b { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+pub fn Value.as_int(v: Value) -> i64 {
+    match v {
+        .Int(n) => n,
+        .Float(f) => f.to_i64(),
+        _ => 0,
+    }
+}
+
+// ---------- errors ----------
+
+pub struct GqlError {
+    message: str
+    code: str
+    line: u64
+    column: u64
+    path: Vec<Value>
+}
+
+pub fn gql_error(message: str, code: str) -> GqlError {
+    GqlError { message: message.clone(), code: code.clone(), line: 0, column: 0, path: Vec.new<Value>() }
+}
+
+fn error_at(message: str, code: str, line: u64, column: u64) -> GqlError {
+    GqlError { message: message.clone(), code: code.clone(), line: line, column: column, path: Vec.new<Value>() }
+}
+
+fn error_path(message: str, code: str, path: Vec<Value>) -> GqlError {
+    GqlError { message: message.clone(), code: code.clone(), line: 0, column: 0, path: path.clone() }
+}
+
+// ---------- document AST ----------
+
+pub enum InputValue {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Text(str)
+    Enum(str)
+    List(Vec<InputValue>)
+    Object(Vec<(str, InputValue)>)
+    Variable(str)
+}
+
+pub struct Argument {
+    name: str
+    value: InputValue
+}
+
+pub struct Directive {
+    name: str
+    args: Vec<Argument>
+}
+
+pub struct Field {
+    alias: str
+    name: str
+    args: Vec<Argument>
+    directives: Vec<Directive>
+    selections: Vec<Selection>
+    line: u64
+    column: u64
+}
+
+pub enum Selection {
+    Field(Field)
+    Spread(str, Vec<Directive>)
+    Inline(str, Vec<Directive>, Vec<Selection>)
+}
+
+pub struct VariableDef {
+    name: str
+    type_name: str
+    default: InputValue
+    has_default: bool
+}
+
+pub struct Operation {
+    kind: str
+    name: str
+    variables: Vec<VariableDef>
+    directives: Vec<Directive>
+    selections: Vec<Selection>
+}
+
+pub struct Fragment {
+    name: str
+    type_condition: str
+    directives: Vec<Directive>
+    selections: Vec<Selection>
+}
+
+pub struct Document {
+    operations: Vec<Operation>
+    fragments: Vec<Fragment>
+}
+
+pub fn Field.response_key(f: Field) -> str {
+    if f.alias.is_empty() { f.name.clone() } else { f.alias.clone() }
+}
+
+// ---------- schema ----------
+
+pub struct ArgDef {
+    name: str
+    type_name: str
+    default: Value
+    has_default: bool
+    description: str
+}
+
+pub struct FieldDef {
+    name: str
+    type_name: str
+    args: Vec<ArgDef>
+    description: str
+}
+
+pub struct TypeDef {
+    name: str
+    kind: str
+    fields: Vec<FieldDef>
+    enum_values: Vec<str>
+    interfaces: Vec<str>
+    description: str
+}
+
+pub struct Schema {
+    query_type: str
+    mutation_type: str
+    subscription_type: str
+    types: Vec<TypeDef>
+}
+
+pub fn arg(name: str, type_name: str) -> ArgDef {
+    ArgDef { name: name.clone(), type_name: type_name.clone(), default: .Null, has_default: false, description: "" }
+}
+
+pub fn arg_default(name: str, type_name: str, default: Value) -> ArgDef {
+    ArgDef { name: name.clone(), type_name: type_name.clone(), default: default.clone(), has_default: true, description: "" }
+}
+
+pub fn field(name: str, type_name: str) -> FieldDef {
+    FieldDef { name: name.clone(), type_name: type_name.clone(), args: Vec.new<ArgDef>(), description: "" }
+}
+
+pub fn field_args(name: str, type_name: str, args: Vec<ArgDef>) -> FieldDef {
+    FieldDef { name: name.clone(), type_name: type_name.clone(), args: args.clone(), description: "" }
+}
+
+pub fn object_type(name: str, fields: Vec<FieldDef>) -> TypeDef {
+    TypeDef { name: name.clone(), kind: "object", fields: fields.clone(), enum_values: Vec.new<str>(), interfaces: Vec.new<str>(), description: "" }
+}
+
+pub fn input_type(name: str, fields: Vec<FieldDef>) -> TypeDef {
+    TypeDef { name: name.clone(), kind: "input", fields: fields.clone(), enum_values: Vec.new<str>(), interfaces: Vec.new<str>(), description: "" }
+}
+
+pub fn enum_type(name: str, values: Vec<str>) -> TypeDef {
+    TypeDef { name: name.clone(), kind: "enum", fields: Vec.new<FieldDef>(), enum_values: values.clone(), interfaces: Vec.new<str>(), description: "" }
+}
+
+pub fn scalar_type(name: str) -> TypeDef {
+    TypeDef { name: name.clone(), kind: "scalar", fields: Vec.new<FieldDef>(), enum_values: Vec.new<str>(), interfaces: Vec.new<str>(), description: "" }
+}
+
+pub fn Schema.new(query_type: str) -> Schema {
+    Schema { query_type: query_type.clone(), mutation_type: "", subscription_type: "", types: Vec.new<TypeDef>() }
+}
+
+pub fn Schema.add(mut s: Schema, t: TypeDef) {
+    let i: u64 = 0
+    loop {
+        if i >= s.types.len() { break }
+        if s.types[i].name == t.name {
+            s.types[i] = t.clone()
+            return
+        }
+        i = i + 1
+    }
+    s.types.push(t.clone())
+}
+
+pub fn Schema.set_mutation(mut s: Schema, name: str) { s.mutation_type = name.clone() }
+pub fn Schema.set_subscription(mut s: Schema, name: str) { s.subscription_type = name.clone() }
+
+// Type reference helpers: "[User!]!" -> base "User", list, non-null.
+pub fn base_type(type_name: str) -> str {
+    let t = type_name.trim()
+    if t.ends_with("!") { return base_type(t[0..t.len() - 1].clone()) }
+    if t.starts_with("[") && t.ends_with("]") { return base_type(t[1..t.len() - 1].clone()) }
+    t.clone()
+}
+
+pub fn is_non_null(type_name: str) -> bool { type_name.trim().ends_with("!") }
+
+pub fn is_list_type(type_name: str) -> bool {
+    let t = type_name.trim()
+    if t.ends_with("!") { return is_list_type(t[0..t.len() - 1].clone()) }
+    t.starts_with("[")
+}
+
+fn inner_type(type_name: str) -> str {
+    let t = type_name.trim()
+    if t.ends_with("!") { return t[0..t.len() - 1].clone() }
+    if t.starts_with("[") && t.ends_with("]") { return t[1..t.len() - 1].clone() }
+    t.clone()
+}
+
+fn builtin_type(name: str) -> Option<TypeDef> {
+    if name == "String" || name == "Int" || name == "Float" || name == "Boolean" || name == "ID" {
+        let t = scalar_type(name)
+        return .Some(t)
+    }
+    if name == "__TypeKind" {
+        return .Some(enum_type(name, ["SCALAR", "OBJECT", "INTERFACE", "UNION", "ENUM", "INPUT_OBJECT", "LIST", "NON_NULL"]))
+    }
+    if name == "__Schema" {
+        return .Some(object_type(name, [
+            field("description", "String"),
+            field("types", "[__Type!]!"),
+            field("queryType", "__Type!"),
+            field("mutationType", "__Type"),
+            field("subscriptionType", "__Type"),
+            field("directives", "[__Directive!]!"),
+        ]))
+    }
+    if name == "__Type" {
+        return .Some(object_type(name, [
+            field("kind", "__TypeKind!"),
+            field("name", "String"),
+            field("description", "String"),
+            field_args("fields", "[__Field!]", [arg_default("includeDeprecated", "Boolean", boolean(false))]),
+            field("interfaces", "[__Type!]"),
+            field("possibleTypes", "[__Type!]"),
+            field_args("enumValues", "[__EnumValue!]", [arg_default("includeDeprecated", "Boolean", boolean(false))]),
+            field_args("inputFields", "[__InputValue!]", [arg_default("includeDeprecated", "Boolean", boolean(false))]),
+            field("ofType", "__Type"),
+            field("specifiedByURL", "String"),
+        ]))
+    }
+    if name == "__Field" {
+        return .Some(object_type(name, [
+            field("name", "String!"),
+            field("description", "String"),
+            field_args("args", "[__InputValue!]!", [arg_default("includeDeprecated", "Boolean", boolean(false))]),
+            field("type", "__Type!"),
+            field("isDeprecated", "Boolean!"),
+            field("deprecationReason", "String"),
+        ]))
+    }
+    if name == "__InputValue" {
+        return .Some(object_type(name, [
+            field("name", "String!"),
+            field("description", "String"),
+            field("type", "__Type!"),
+            field("defaultValue", "String"),
+            field("isDeprecated", "Boolean!"),
+            field("deprecationReason", "String"),
+        ]))
+    }
+    if name == "__EnumValue" {
+        return .Some(object_type(name, [
+            field("name", "String!"),
+            field("description", "String"),
+            field("isDeprecated", "Boolean!"),
+            field("deprecationReason", "String"),
+        ]))
+    }
+    if name == "__Directive" {
+        return .Some(object_type(name, [
+            field("name", "String!"),
+            field("description", "String"),
+            field("locations", "[String!]!"),
+            field_args("args", "[__InputValue!]!", [arg_default("includeDeprecated", "Boolean", boolean(false))]),
+            field("isRepeatable", "Boolean!"),
+        ]))
+    }
+    .None
+}
+
+pub fn Schema.find_type(s: Schema, name: str) -> Option<TypeDef> {
+    for t in s.types {
+        if t.name == name { return .Some(t.clone()) }
+    }
+    builtin_type(name)
+}
+
+fn field_def_for(s: Schema, type_name: str, field_name: str) -> Option<FieldDef> {
+    if field_name == "__typename" {
+        return .Some(field("__typename", "String!"))
+    }
+    if type_name == s.query_type && field_name == "__schema" {
+        return .Some(field("__schema", "__Schema!"))
+    }
+    if type_name == s.query_type && field_name == "__type" {
+        return .Some(field_args("__type", "__Type", [arg("name", "String!")]))
+    }
+    let t = match s.find_type(type_name) { .Some(v) => v, .None => return .None }
+    for f in t.fields {
+        if f.name == field_name { return .Some(f.clone()) }
+    }
+    for iface in t.interfaces {
+        let it = match s.find_type(iface) { .Some(v) => v, .None => continue }
+        for f in it.fields {
+            if f.name == field_name { return .Some(f.clone()) }
+        }
+    }
+    .None
+}
+
+// ---------- limits and resolvers ----------
+
+@derive(Copy)
+pub struct Limits {
+    max_depth: u64
+    max_complexity: u64
+}
+
+pub fn default_limits() -> Limits { Limits { max_depth: 12, max_complexity: 1000 } }
+pub fn limits(max_depth: u64, max_complexity: u64) -> Limits {
+    Limits { max_depth: max_depth, max_complexity: max_complexity }
+}
+
+// A resolver receives the parent value, the resolved arguments as an
+// object value, and the caller-supplied context value. Returning an
+// error string records a field error at that field's path and yields
+// null for the field (bubbling through non-null positions).
+pub struct Resolvers {
+    handlers: Vec<(str, fn(Value, Value, Value) -> Result<Value, str>)>
+}
+
+pub fn Resolvers.new() -> Resolvers {
+    Resolvers { handlers: Vec.new<(str, fn(Value, Value, Value) -> Result<Value, str>)>() }
+}
+
+pub fn Resolvers.add(mut r: Resolvers, type_name: str, field_name: str, handler: fn(Value, Value, Value) -> Result<Value, str>) {
+    let key = "${type_name}.${field_name}"
+    let i: u64 = 0
+    loop {
+        if i >= r.handlers.len() { break }
+        if r.handlers[i].0 == key {
+            r.handlers[i] = (key.clone(), handler)
+            return
+        }
+        i = i + 1
+    }
+    r.handlers.push((key, handler))
+}
+
+fn Resolvers.find(r: Resolvers, type_name: str, field_name: str) -> Option<fn(Value, Value, Value) -> Result<Value, str>> {
+    let key = "${type_name}.${field_name}"
+    for h in r.handlers {
+        if h.0 == key { return .Some(h.1) }
+    }
+    .None
+}
+
+pub struct Response {
+    data: Value
+    has_data: bool
+    errors: Vec<GqlError>
+}
+
+fn request_error(errors: Vec<GqlError>) -> Response {
+    Response { data: .Null, has_data: false, errors: errors.clone() }
+}
+
+// ---------- parser ----------
+
+struct Parser {
+    src: str
+    pos: u64
+    error: str
+    error_pos: u64
+}
+
+fn Parser.new(src: str) -> Parser {
+    Parser { src: src.clone(), pos: 0, error: "", error_pos: 0 }
+}
+
+fn Parser.fail(mut p: Parser, message: str) {
+    if p.error.is_empty() {
+        p.error = message.clone()
+        p.error_pos = p.pos
+    }
+}
+
+fn Parser.peek(p: Parser) -> i64 {
+    if p.pos >= p.src.len() { -1 } else { p.src.byte(p.pos).to_i64() }
+}
+
+fn Parser.peek_at(p: Parser, offset: u64) -> i64 {
+    if p.pos + offset >= p.src.len() { -1 } else { p.src.byte(p.pos + offset).to_i64() }
+}
+
+fn is_name_start(b: i64) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_name_char(b: i64) -> bool {
+    is_name_start(b) || (b >= 48 && b <= 57)
+}
+
+// Whitespace, commas, byte-order marks, and comments are insignificant.
+fn Parser.skip(mut p: Parser) {
+    loop {
+        if p.pos >= p.src.len() { break }
+        let b = p.src.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 44 {
+            p.pos = p.pos + 1
+        } else if b == 35 {
+            loop {
+                if p.pos >= p.src.len() || p.src.byte(p.pos) == 10 { break }
+                p.pos = p.pos + 1
+            }
+        } else if b == 239 && p.peek_at(1) == 187 && p.peek_at(2) == 191 {
+            p.pos = p.pos + 3
+        } else {
+            break
+        }
+    }
+}
+
+fn Parser.skip_json(mut p: Parser) {
+    loop {
+        if p.pos >= p.src.len() { break }
+        let b = p.src.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+fn Parser.expect(mut p: Parser, b: i64, what: str) -> bool {
+    p.skip()
+    if p.peek() == b {
+        p.pos = p.pos + 1
+        return true
+    }
+    p.fail("expected ${what}")
+    false
+}
+
+fn Parser.eat(mut p: Parser, b: i64) -> bool {
+    p.skip()
+    if p.peek() == b {
+        p.pos = p.pos + 1
+        return true
+    }
+    false
+}
+
+fn Parser.name(mut p: Parser) -> str {
+    p.skip()
+    if !is_name_start(p.peek()) {
+        p.fail("expected a name")
+        return ""
+    }
+    let start = p.pos
+    loop {
+        if !is_name_char(p.peek()) { break }
+        p.pos = p.pos + 1
+    }
+    p.src[start..p.pos].clone()
+}
+
+fn Parser.peek_name(p: Parser) -> str {
+    let q = Parser { src: p.src.clone(), pos: p.pos, error: "", error_pos: 0 }
+    q.skip()
+    if !is_name_start(q.peek()) { return "" }
+    let start = q.pos
+    loop {
+        if !is_name_char(q.peek()) { break }
+        q.pos = q.pos + 1
+    }
+    q.src[start..q.pos].clone()
+}
+
+fn line_column(src: str, pos: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let column: u64 = 1
+    let i: u64 = 0
+    loop {
+        if i >= pos || i >= src.len() { break }
+        if src.byte(i) == 10 {
+            line = line + 1
+            column = 1
+        } else {
+            column = column + 1
+        }
+        i = i + 1
+    }
+    (line, column)
+}
+
+fn parser_error(p: Parser, code: str) -> GqlError {
+    let lc = line_column(p.src, p.error_pos)
+    error_at(p.error.clone(), code, lc.0, lc.1)
+}
+
+fn utf8_push(mut out: str, cp: u64) {
+    if cp < 128 {
+        let b = Vec.new<u8>()
+        b.push(cp.to_u8())
+        out.push(std.text.from_utf8(b) ?? "")
+    } else if cp < 2048 {
+        let b = Vec.new<u8>()
+        b.push((192 + cp / 64).to_u8())
+        b.push((128 + cp % 64).to_u8())
+        out.push(std.text.from_utf8(b) ?? "")
+    } else if cp < 65536 {
+        let b = Vec.new<u8>()
+        b.push((224 + cp / 4096).to_u8())
+        b.push((128 + (cp / 64) % 64).to_u8())
+        b.push((128 + cp % 64).to_u8())
+        out.push(std.text.from_utf8(b) ?? "")
+    } else {
+        let b = Vec.new<u8>()
+        b.push((240 + cp / 262144).to_u8())
+        b.push((128 + (cp / 4096) % 64).to_u8())
+        b.push((128 + (cp / 64) % 64).to_u8())
+        b.push((128 + cp % 64).to_u8())
+        out.push(std.text.from_utf8(b) ?? "")
+    }
+}
+
+fn hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { b - 48 }
+    else if b >= 97 && b <= 102 { b - 87 }
+    else if b >= 65 && b <= 70 { b - 55 }
+    else { -1 }
+}
+
+fn Parser.hex4(mut p: Parser) -> u64 {
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        let h = hex_val(p.peek())
+        if h < 0 {
+            p.fail("invalid unicode escape")
+            return 0
+        }
+        value = value * 16 + h.to_u64()
+        p.pos = p.pos + 1
+        i = i + 1
+    }
+    value
+}
+
+// Parses a quoted string or a block string. Assumes the opening
+// quote is at the current position.
+fn Parser.string(mut p: Parser) -> str {
+    if p.peek() == 34 && p.peek_at(1) == 34 && p.peek_at(2) == 34 {
+        p.pos = p.pos + 3
+        let out = ""
+        loop {
+            if p.pos >= p.src.len() {
+                p.fail("unterminated block string")
+                break
+            }
+            if p.peek() == 92 && p.peek_at(1) == 34 && p.peek_at(2) == 34 && p.peek_at(3) == 34 {
+                out.push("\"\"\"")
+                p.pos = p.pos + 4
+            } else if p.peek() == 34 && p.peek_at(1) == 34 && p.peek_at(2) == 34 {
+                p.pos = p.pos + 3
+                break
+            } else {
+                out.push(p.src[p.pos..p.pos + 1].clone())
+                p.pos = p.pos + 1
+            }
+        }
+        return dedent_block(out)
+    }
+    p.pos = p.pos + 1
+    let out = ""
+    loop {
+        if p.pos >= p.src.len() {
+            p.fail("unterminated string")
+            break
+        }
+        let b = p.src.byte(p.pos)
+        if b == 34 {
+            p.pos = p.pos + 1
+            break
+        }
+        if b == 10 || b == 13 {
+            p.fail("unterminated string")
+            break
+        }
+        if b == 92 {
+            p.pos = p.pos + 1
+            let e = p.peek()
+            p.pos = p.pos + 1
+            if e == 34 { out.push("\"") }
+            else if e == 92 { out.push("\\") }
+            else if e == 47 { out.push("/") }
+            else if e == 98 { utf8_push(mut out, 8) }
+            else if e == 102 { utf8_push(mut out, 12) }
+            else if e == 110 { out.push("\n") }
+            else if e == 114 { out.push("\r") }
+            else if e == 116 { out.push("\t") }
+            else if e == 117 {
+                let cp = p.hex4()
+                if cp >= 55296 && cp <= 56319 && p.peek() == 92 && p.peek_at(1) == 117 {
+                    p.pos = p.pos + 2
+                    let low = p.hex4()
+                    if low >= 56320 && low <= 57343 {
+                        utf8_push(mut out, 65536 + (cp - 55296) * 1024 + (low - 56320))
+                    } else {
+                        p.fail("invalid surrogate pair")
+                    }
+                } else {
+                    utf8_push(mut out, cp)
+                }
+            } else {
+                p.fail("invalid escape sequence")
+            }
+        } else {
+            out.push(p.src[p.pos..p.pos + 1].clone())
+            p.pos = p.pos + 1
+        }
+    }
+    out
+}
+
+fn dedent_block(raw: str) -> str {
+    let lines = raw.split("\n")
+    let common: u64 = 0
+    let seen = false
+    let i: u64 = 1
+    loop {
+        if i >= lines.len() { break }
+        let line = lines[i]
+        if line.trim().is_empty() {
+            i = i + 1
+            continue
+        }
+        let indent: u64 = 0
+        loop {
+            if indent >= line.len() { break }
+            let b = line.byte(indent)
+            if b != 32 && b != 9 { break }
+            indent = indent + 1
+        }
+        if !seen || indent < common {
+            common = indent
+            seen = true
+        }
+        i = i + 1
+    }
+    let out_lines = Vec.new<str>()
+    let j: u64 = 0
+    loop {
+        if j >= lines.len() { break }
+        let line = lines[j]
+        if j > 0 && common > 0 && line.len() >= common {
+            out_lines.push(line[common..line.len()].clone())
+        } else if j > 0 && line.trim().is_empty() {
+            out_lines.push("")
+        } else {
+            out_lines.push(line.clone())
+        }
+        j = j + 1
+    }
+    let start: u64 = 0
+    loop {
+        if start >= out_lines.len() || !out_lines[start].trim().is_empty() { break }
+        start = start + 1
+    }
+    let end = out_lines.len()
+    loop {
+        if end <= start || !out_lines[end - 1].trim().is_empty() { break }
+        end = end - 1
+    }
+    let kept = Vec.new<str>()
+    let k = start
+    loop {
+        if k >= end { break }
+        kept.push(out_lines[k].clone())
+        k = k + 1
+    }
+    std.text.join(kept, "\n")
+}
+
+fn Parser.number(mut p: Parser) -> InputValue {
+    let start = p.pos
+    if p.peek() == 45 { p.pos = p.pos + 1 }
+    if p.peek() == 48 {
+        p.pos = p.pos + 1
+    } else {
+        if p.peek() < 49 || p.peek() > 57 {
+            p.fail("invalid number")
+            return .Null
+        }
+        loop {
+            if p.peek() < 48 || p.peek() > 57 { break }
+            p.pos = p.pos + 1
+        }
+    }
+    let is_float = false
+    if p.peek() == 46 {
+        is_float = true
+        p.pos = p.pos + 1
+        if p.peek() < 48 || p.peek() > 57 {
+            p.fail("invalid number")
+            return .Null
+        }
+        loop {
+            if p.peek() < 48 || p.peek() > 57 { break }
+            p.pos = p.pos + 1
+        }
+    }
+    if p.peek() == 101 || p.peek() == 69 {
+        is_float = true
+        p.pos = p.pos + 1
+        if p.peek() == 43 || p.peek() == 45 { p.pos = p.pos + 1 }
+        if p.peek() < 48 || p.peek() > 57 {
+            p.fail("invalid number")
+            return .Null
+        }
+        loop {
+            if p.peek() < 48 || p.peek() > 57 { break }
+            p.pos = p.pos + 1
+        }
+    }
+    if is_name_char(p.peek()) || p.peek() == 46 {
+        p.fail("invalid number")
+        return .Null
+    }
+    let tok = p.src[start..p.pos].clone()
+    if is_float {
+        let r = try std.num.parse_f64(tok)
+        return .Float(r.ok() ?? 0.0)
+    }
+    let r: Option<i64> = try std.num.parse_i64(tok)
+    match r {
+        .Some(n) => .Int(n),
+        .None => {
+            let f = try std.num.parse_f64(tok)
+            .Float(f.ok() ?? 0.0)
+        },
+    }
+}
+
+fn Parser.value(mut p: Parser, const_only: bool) -> InputValue {
+    p.skip()
+    let b = p.peek()
+    if b == 36 {
+        if const_only {
+            p.fail("variables are not allowed here")
+            return .Null
+        }
+        p.pos = p.pos + 1
+        return .Variable(p.name())
+    }
+    if b == 34 { return .Text(p.string()) }
+    if b == 91 {
+        p.pos = p.pos + 1
+        let items = Vec.new<InputValue>()
+        loop {
+            p.skip()
+            if p.peek() == 93 {
+                p.pos = p.pos + 1
+                break
+            }
+            if p.pos >= p.src.len() {
+                p.fail("unterminated list value")
+                break
+            }
+            items.push(p.value(const_only))
+            if !p.error.is_empty() { break }
+        }
+        return .List(items)
+    }
+    if b == 123 {
+        p.pos = p.pos + 1
+        let pairs = Vec.new<(str, InputValue)>()
+        loop {
+            p.skip()
+            if p.peek() == 125 {
+                p.pos = p.pos + 1
+                break
+            }
+            if p.pos >= p.src.len() {
+                p.fail("unterminated object value")
+                break
+            }
+            let key = p.name()
+            if !p.expect(58, "':'") { break }
+            let v = p.value(const_only)
+            for pair in pairs {
+                if pair.0 == key { p.fail("duplicate object field '${key}'") }
+            }
+            pairs.push((key, v))
+            if !p.error.is_empty() { break }
+        }
+        return .Object(pairs)
+    }
+    if b == 45 || (b >= 48 && b <= 57) { return p.number() }
+    if is_name_start(b) {
+        let name = p.name()
+        if name == "true" { return .Bool(true) }
+        if name == "false" { return .Bool(false) }
+        if name == "null" { return .Null }
+        return .Enum(name)
+    }
+    p.fail("expected a value")
+    .Null
+}
+
+fn Parser.arguments(mut p: Parser, const_only: bool) -> Vec<Argument> {
+    let args = Vec.new<Argument>()
+    p.skip()
+    if p.peek() != 40 { return args }
+    p.pos = p.pos + 1
+    loop {
+        p.skip()
+        if p.peek() == 41 {
+            p.pos = p.pos + 1
+            break
+        }
+        if p.pos >= p.src.len() {
+            p.fail("unterminated arguments")
+            break
+        }
+        let name = p.name()
+        if !p.expect(58, "':'") { break }
+        let v = p.value(const_only)
+        for a in args {
+            if a.name == name { p.fail("duplicate argument '${name}'") }
+        }
+        args.push(Argument { name: name, value: v })
+        if !p.error.is_empty() { break }
+    }
+    if args.is_empty() && p.error.is_empty() {
+        p.fail("argument list must not be empty")
+    }
+    args
+}
+
+fn Parser.directives(mut p: Parser, const_only: bool) -> Vec<Directive> {
+    let out = Vec.new<Directive>()
+    loop {
+        p.skip()
+        if p.peek() != 64 { break }
+        p.pos = p.pos + 1
+        let name = p.name()
+        let args = p.arguments(const_only)
+        out.push(Directive { name: name, args: args })
+        if !p.error.is_empty() { break }
+    }
+    out
+}
+
+fn Parser.selection_set(mut p: Parser) -> Vec<Selection> {
+    let out = Vec.new<Selection>()
+    if !p.expect(123, "'{'") { return out }
+    loop {
+        p.skip()
+        if p.peek() == 125 {
+            p.pos = p.pos + 1
+            break
+        }
+        if p.pos >= p.src.len() {
+            p.fail("unterminated selection set")
+            break
+        }
+        out.push(p.selection())
+        if !p.error.is_empty() { break }
+    }
+    if out.is_empty() && p.error.is_empty() {
+        p.fail("selection set must not be empty")
+    }
+    out
+}
+
+fn Parser.selection(mut p: Parser) -> Selection {
+    p.skip()
+    let lc = line_column(p.src, p.pos)
+    if p.peek() == 46 && p.peek_at(1) == 46 && p.peek_at(2) == 46 {
+        p.pos = p.pos + 3
+        p.skip()
+        if p.peek_name() == "on" {
+            p.name()
+            let condition = p.name()
+            let dirs = p.directives(false)
+            let sels = p.selection_set()
+            return .Inline(condition, dirs, sels)
+        }
+        if p.peek() == 123 || p.peek() == 64 {
+            let dirs = p.directives(false)
+            let sels = p.selection_set()
+            return .Inline("", dirs, sels)
+        }
+        let name = p.name()
+        if name == "on" {
+            p.fail("fragment name must not be 'on'")
+        }
+        let dirs = p.directives(false)
+        return .Spread(name, dirs)
+    }
+    let first = p.name()
+    let alias = ""
+    let name = first.clone()
+    p.skip()
+    if p.peek() == 58 {
+        p.pos = p.pos + 1
+        alias = first
+        name = p.name()
+    }
+    let args = p.arguments(false)
+    let dirs = p.directives(false)
+    let sels = Vec.new<Selection>()
+    p.skip()
+    if p.peek() == 123 {
+        sels = p.selection_set()
+    }
+    .Field(Field { alias: alias, name: name, args: args, directives: dirs, selections: sels, line: lc.0, column: lc.1 })
+}
+
+fn Parser.type_ref(mut p: Parser) -> str {
+    p.skip()
+    let out = ""
+    if p.peek() == 91 {
+        p.pos = p.pos + 1
+        let inner = p.type_ref()
+        if !p.expect(93, "']'") { return out }
+        out.push("[${inner}]")
+    } else {
+        out.push(p.name())
+    }
+    p.skip()
+    if p.peek() == 33 {
+        p.pos = p.pos + 1
+        out.push("!")
+    }
+    out
+}
+
+fn Parser.variable_defs(mut p: Parser) -> Vec<VariableDef> {
+    let out = Vec.new<VariableDef>()
+    p.skip()
+    if p.peek() != 40 { return out }
+    p.pos = p.pos + 1
+    loop {
+        p.skip()
+        if p.peek() == 41 {
+            p.pos = p.pos + 1
+            break
+        }
+        if p.pos >= p.src.len() {
+            p.fail("unterminated variable definitions")
+            break
+        }
+        if !p.expect(36, "'$'") { break }
+        let name = p.name()
+        if !p.expect(58, "':'") { break }
+        let type_name = p.type_ref()
+        let default = InputValue.Null
+        let has_default = false
+        p.skip()
+        if p.peek() == 61 {
+            p.pos = p.pos + 1
+            default = p.value(true)
+            has_default = true
+        }
+        let _dirs = p.directives(true)
+        for v in out {
+            if v.name == name { p.fail("duplicate variable '$${name}'") }
+        }
+        out.push(VariableDef { name: name, type_name: type_name, default: default, has_default: has_default })
+        if !p.error.is_empty() { break }
+    }
+    if out.is_empty() && p.error.is_empty() {
+        p.fail("variable definition list must not be empty")
+    }
+    out
+}
+
+pub fn parse_document(source: str) -> Result<Document, GqlError> {
+    let p = Parser.new(source)
+    let doc = Document { operations: Vec.new<Operation>(), fragments: Vec.new<Fragment>() }
+    loop {
+        p.skip()
+        if p.pos >= p.src.len() { break }
+        if p.peek() == 123 {
+            let sels = p.selection_set()
+            doc.operations.push(Operation { kind: "query", name: "", variables: Vec.new<VariableDef>(), directives: Vec.new<Directive>(), selections: sels })
+        } else {
+            let keyword = p.peek_name()
+            if keyword == "query" || keyword == "mutation" || keyword == "subscription" {
+                p.name()
+                p.skip()
+                let name = ""
+                if is_name_start(p.peek()) { name = p.name() }
+                let vars = p.variable_defs()
+                let dirs = p.directives(false)
+                let sels = p.selection_set()
+                doc.operations.push(Operation { kind: keyword, name: name, variables: vars, directives: dirs, selections: sels })
+            } else if keyword == "fragment" {
+                p.name()
+                let name = p.name()
+                if name == "on" { p.fail("fragment name must not be 'on'") }
+                if p.name() != "on" { p.fail("expected 'on' in fragment definition") }
+                let condition = p.name()
+                let dirs = p.directives(false)
+                let sels = p.selection_set()
+                doc.fragments.push(Fragment { name: name, type_condition: condition, directives: dirs, selections: sels })
+            } else if keyword.is_empty() {
+                p.fail("expected a definition")
+            } else {
+                p.fail("unsupported definition '${keyword}' in an executable document")
+            }
+        }
+        if !p.error.is_empty() { break }
+    }
+    if !p.error.is_empty() {
+        return .Err(parser_error(p, "GRAPHQL_PARSE_FAILED"))
+    }
+    if doc.operations.is_empty() {
+        return .Err(gql_error("document contains no operation", "GRAPHQL_PARSE_FAILED"))
+    }
+    .Ok(doc)
+}
+
+// ---------- SDL schema definition ----------
+
+fn Parser.description(mut p: Parser) -> str {
+    p.skip()
+    if p.peek() == 34 { return p.string() }
+    ""
+}
+
+fn Parser.arg_defs(mut p: Parser) -> Vec<ArgDef> {
+    let out = Vec.new<ArgDef>()
+    p.skip()
+    if p.peek() != 40 { return out }
+    p.pos = p.pos + 1
+    loop {
+        let desc = p.description()
+        p.skip()
+        if p.peek() == 41 {
+            p.pos = p.pos + 1
+            break
+        }
+        if p.pos >= p.src.len() {
+            p.fail("unterminated argument definitions")
+            break
+        }
+        let name = p.name()
+        if !p.expect(58, "':'") { break }
+        let type_name = p.type_ref()
+        let default = Value.Null
+        let has_default = false
+        p.skip()
+        if p.peek() == 61 {
+            p.pos = p.pos + 1
+            let v = p.value(true)
+            default = coerce_input(v, Value.Null)
+            has_default = true
+        }
+        let _dirs = p.directives(true)
+        out.push(ArgDef { name: name, type_name: type_name, default: default, has_default: has_default, description: desc })
+        if !p.error.is_empty() { break }
+    }
+    out
+}
+
+fn Parser.field_defs(mut p: Parser, is_input: bool) -> Vec<FieldDef> {
+    let out = Vec.new<FieldDef>()
+    if !p.expect(123, "'{'") { return out }
+    loop {
+        let desc = p.description()
+        p.skip()
+        if p.peek() == 125 {
+            p.pos = p.pos + 1
+            break
+        }
+        if p.pos >= p.src.len() {
+            p.fail("unterminated field definitions")
+            break
+        }
+        let name = p.name()
+        let args = if is_input { Vec.new<ArgDef>() } else { p.arg_defs() }
+        if !p.expect(58, "':'") { break }
+        let type_name = p.type_ref()
+        if is_input {
+            p.skip()
+            if p.peek() == 61 {
+                p.pos = p.pos + 1
+                let v = p.value(true)
+                let dflt = coerce_input(v, Value.Null)
+                args.push(ArgDef { name: "__default", type_name: type_name.clone(), default: dflt, has_default: true, description: "" })
+            }
+        }
+        let _dirs = p.directives(true)
+        for f in out {
+            if f.name == name { p.fail("duplicate field '${name}'") }
+        }
+        out.push(FieldDef { name: name, type_name: type_name, args: args, description: desc })
+        if !p.error.is_empty() { break }
+    }
+    out
+}
+
+// Parses a schema written in SDL: object, input, interface, enum,
+// scalar, and union definitions, an optional schema block naming the
+// root operation types, descriptions, argument defaults, and
+// directive definitions (recorded nowhere; execution honours the
+// built-in skip and include directives). Root types default to the
+// conventional Query, Mutation, and Subscription names when defined.
+pub fn parse_schema(source: str) -> Result<Schema, GqlError> {
+    let p = Parser.new(source)
+    let schema = Schema.new("Query")
+    let named_roots = false
+    loop {
+        let desc = p.description()
+        p.skip()
+        if p.pos >= p.src.len() { break }
+        let keyword = p.peek_name()
+        if keyword == "type" || keyword == "interface" || keyword == "input" {
+            p.name()
+            let name = p.name()
+            let interfaces = Vec.new<str>()
+            if keyword == "type" && p.peek_name() == "implements" {
+                p.name()
+                p.skip()
+                if p.peek() == 38 { p.pos = p.pos + 1 }
+                interfaces.push(p.name())
+                loop {
+                    p.skip()
+                    if p.peek() != 38 { break }
+                    p.pos = p.pos + 1
+                    interfaces.push(p.name())
+                }
+            }
+            let _dirs = p.directives(true)
+            let fields = p.field_defs(keyword == "input")
+            let kind = if keyword == "type" { "object" } else { keyword.clone() }
+            schema.add(TypeDef { name: name, kind: kind, fields: fields, enum_values: Vec.new<str>(), interfaces: interfaces, description: desc })
+        } else if keyword == "enum" {
+            p.name()
+            let name = p.name()
+            let _dirs = p.directives(true)
+            let values = Vec.new<str>()
+            if p.expect(123, "'{'") {
+                loop {
+                    let _vdesc = p.description()
+                    p.skip()
+                    if p.peek() == 125 {
+                        p.pos = p.pos + 1
+                        break
+                    }
+                    if p.pos >= p.src.len() {
+                        p.fail("unterminated enum definition")
+                        break
+                    }
+                    values.push(p.name())
+                    let _vdirs = p.directives(true)
+                    if !p.error.is_empty() { break }
+                }
+            }
+            schema.add(TypeDef { name: name, kind: "enum", fields: Vec.new<FieldDef>(), enum_values: values, interfaces: Vec.new<str>(), description: desc })
+        } else if keyword == "scalar" {
+            p.name()
+            let name = p.name()
+            let _dirs = p.directives(true)
+            schema.add(TypeDef { name: name, kind: "scalar", fields: Vec.new<FieldDef>(), enum_values: Vec.new<str>(), interfaces: Vec.new<str>(), description: desc })
+        } else if keyword == "union" {
+            p.name()
+            let name = p.name()
+            let _dirs = p.directives(true)
+            let members = Vec.new<str>()
+            p.skip()
+            if p.peek() == 61 {
+                p.pos = p.pos + 1
+                p.skip()
+                if p.peek() == 124 { p.pos = p.pos + 1 }
+                members.push(p.name())
+                loop {
+                    p.skip()
+                    if p.peek() != 124 { break }
+                    p.pos = p.pos + 1
+                    members.push(p.name())
+                }
+            }
+            schema.add(TypeDef { name: name, kind: "union", fields: Vec.new<FieldDef>(), enum_values: members, interfaces: Vec.new<str>(), description: desc })
+        } else if keyword == "schema" {
+            p.name()
+            let _dirs = p.directives(true)
+            named_roots = true
+            if p.expect(123, "'{'") {
+                loop {
+                    p.skip()
+                    if p.peek() == 125 {
+                        p.pos = p.pos + 1
+                        break
+                    }
+                    if p.pos >= p.src.len() {
+                        p.fail("unterminated schema definition")
+                        break
+                    }
+                    let role = p.name()
+                    if !p.expect(58, "':'") { break }
+                    let root = p.name()
+                    if role == "query" { schema.query_type = root }
+                    else if role == "mutation" { schema.mutation_type = root }
+                    else if role == "subscription" { schema.subscription_type = root }
+                    else { p.fail("unknown schema role '${role}'") }
+                    if !p.error.is_empty() { break }
+                }
+            }
+        } else if keyword == "directive" {
+            p.name()
+            if !p.expect(64, "'@'") { break }
+            p.name()
+            let _args = p.arg_defs()
+            if p.peek_name() == "repeatable" { p.name() }
+            if p.name() != "on" { p.fail("expected 'on' in directive definition") }
+            p.skip()
+            if p.peek() == 124 { p.pos = p.pos + 1 }
+            p.name()
+            loop {
+                p.skip()
+                if p.peek() != 124 { break }
+                p.pos = p.pos + 1
+                let _member = p.name()
+            }
+        } else if keyword == "extend" {
+            p.fail("schema extensions are not supported by parse_schema; merge definitions before parsing")
+        } else if keyword.is_empty() {
+            p.fail("expected a schema definition")
+        } else {
+            p.fail("unsupported schema definition '${keyword}'")
+        }
+        if !p.error.is_empty() { break }
+    }
+    if !p.error.is_empty() {
+        return .Err(parser_error(p, "GRAPHQL_PARSE_FAILED"))
+    }
+    if schema.types.is_empty() {
+        return .Err(gql_error("schema contains no type definitions", "GRAPHQL_PARSE_FAILED"))
+    }
+    if !named_roots {
+        if schema.find_type("Mutation").is_some() { schema.mutation_type = "Mutation" }
+        if schema.find_type("Subscription").is_some() { schema.subscription_type = "Subscription" }
+    }
+    if schema.find_type(schema.query_type).is_none() {
+        return .Err(gql_error("query root type '${schema.query_type}' is not defined", "GRAPHQL_VALIDATION_FAILED"))
+    }
+    .Ok(schema)
+}
+
+// ---------- input coercion ----------
+
+fn coerce_input(v: InputValue, variables: Value) -> Value {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Float(f) => .Float(f),
+        .Text(s) => .Text(s.clone()),
+        .Enum(s) => .Text(s.clone()),
+        .Variable(name) => variables.get(name),
+        .List(items) => {
+            let out = Vec.new<Value>()
+            for item in items { out.push(coerce_input(item, variables)) }
+            .List(out)
+        },
+        .Object(pairs) => {
+            let out = Vec.new<(str, Value)>()
+            for pair in pairs {
+                // An absent variable inside an input object omits the field.
+                match pair.1 {
+                    .Variable(name) => {
+                        if variables.has(name) {
+                            out.push((pair.0.clone(), variables.get(name)))
+                        }
+                    },
+                    _ => out.push((pair.0.clone(), coerce_input(pair.1, variables))),
+                }
+            }
+            .Object(out)
+        },
+    }
+}
+
+fn collect_variables(v: InputValue, mut out: Vec<str>) {
+    match v {
+        .Variable(name) => {
+            if !out.contains(name) { out.push(name.clone()) }
+        },
+        .List(items) => {
+            for item in items { collect_variables(item, mut out) }
+        },
+        .Object(pairs) => {
+            for pair in pairs { collect_variables(pair.1, mut out) }
+        },
+        _ => {},
+    }
+}
+
+// ---------- validation, depth, complexity ----------
+
+fn find_fragment(doc: Document, name: str) -> Option<Fragment> {
+    for f in doc.fragments {
+        if f.name == name { return .Some(f.clone()) }
+    }
+    .None
+}
+
+fn root_type_for(schema: Schema, kind: str) -> str {
+    if kind == "mutation" { schema.mutation_type.clone() }
+    else if kind == "subscription" { schema.subscription_type.clone() }
+    else { schema.query_type.clone() }
+}
+
+@derive(Copy)
+struct Measure {
+    depth: u64
+    complexity: u64
+}
+
+fn measure_selections(doc: Document, selections: Vec<Selection>, depth: u64, visited: Vec<str>, mut errors: Vec<GqlError>) -> Measure {
+    let m = Measure { depth: depth, complexity: 0 }
+    for sel in selections {
+        match sel {
+            .Field(f) => {
+                m.complexity = m.complexity + 1
+                if !f.selections.is_empty() {
+                    let sub = measure_selections(doc, f.selections, depth + 1, visited, mut errors)
+                    if sub.depth > m.depth { m.depth = sub.depth }
+                    m.complexity = m.complexity + sub.complexity
+                } else if depth > m.depth {
+                    m.depth = depth
+                }
+            },
+            .Spread(name, _dirs) => {
+                if visited.contains(name) {
+                    errors.push(gql_error("fragment cycle detected through '${name}'", "GRAPHQL_VALIDATION_FAILED"))
+                } else {
+                    match find_fragment(doc, name) {
+                        .Some(frag) => {
+                            let next = visited.clone()
+                            next.push(name.clone())
+                            let sub = measure_selections(doc, frag.selections, depth, next, mut errors)
+                            if sub.depth > m.depth { m.depth = sub.depth }
+                            m.complexity = m.complexity + sub.complexity
+                        },
+                        .None => errors.push(gql_error("unknown fragment '${name}'", "GRAPHQL_VALIDATION_FAILED")),
+                    }
+                }
+            },
+            .Inline(_cond, _dirs, sels) => {
+                let sub = measure_selections(doc, sels, depth, visited, mut errors)
+                if sub.depth > m.depth { m.depth = sub.depth }
+                m.complexity = m.complexity + sub.complexity
+            },
+        }
+    }
+    m
+}
+
+pub fn operation_depth(doc: Document, op: Operation) -> u64 {
+    let errors = Vec.new<GqlError>()
+    measure_selections(doc, op.selections, 1, Vec.new<str>(), mut errors).depth
+}
+
+pub fn operation_complexity(doc: Document, op: Operation) -> u64 {
+    let errors = Vec.new<GqlError>()
+    measure_selections(doc, op.selections, 1, Vec.new<str>(), mut errors).complexity
+}
+
+fn validate_directives(directives: Vec<Directive>, mut errors: Vec<GqlError>, mut used_vars: Vec<str>) {
+    for d in directives {
+        if d.name != "skip" && d.name != "include" {
+            errors.push(gql_error("unknown directive '@${d.name}'", "GRAPHQL_VALIDATION_FAILED"))
+            continue
+        }
+        let has_if = false
+        for a in d.args {
+            collect_variables(a.value, mut used_vars)
+            if a.name == "if" {
+                has_if = true
+            } else {
+                errors.push(gql_error("unknown argument '${a.name}' on directive '@${d.name}'", "GRAPHQL_VALIDATION_FAILED"))
+            }
+        }
+        if !has_if {
+            errors.push(gql_error("directive '@${d.name}' requires argument 'if'", "GRAPHQL_VALIDATION_FAILED"))
+        }
+    }
+}
+
+fn condition_applies(schema: Schema, condition: str, type_name: str) -> bool {
+    if condition.is_empty() || condition == type_name { return true }
+    let cond = match schema.find_type(condition) { .Some(v) => v, .None => return false }
+    if cond.kind == "union" { return cond.enum_values.contains(type_name) }
+    if cond.kind == "interface" {
+        let t = match schema.find_type(type_name) { .Some(v) => v, .None => return false }
+        return t.interfaces.contains(condition)
+    }
+    let t = match schema.find_type(type_name) { .Some(v) => v, .None => return false }
+    if t.kind == "union" { return t.enum_values.contains(condition) }
+    if t.kind == "interface" {
+        let c = match schema.find_type(condition) { .Some(v) => v, .None => return false }
+        return c.interfaces.contains(type_name)
+    }
+    false
+}
+
+fn validate_selections(schema: Schema, doc: Document, type_name: str, selections: Vec<Selection>, visited: Vec<str>, mut errors: Vec<GqlError>, mut used_vars: Vec<str>) {
+    for sel in selections {
+        match sel {
+            .Field(f) => {
+                validate_directives(f.directives, mut errors, mut used_vars)
+                for a in f.args { collect_variables(a.value, mut used_vars) }
+                let def = field_def_for(schema, type_name, f.name)
+                match def {
+                    .None => {
+                        errors.push(error_at("cannot query field '${f.name}' on type '${type_name}'", "GRAPHQL_VALIDATION_FAILED", f.line, f.column))
+                    },
+                    .Some(fd) => {
+                        for a in f.args {
+                            let known = false
+                            for ad in fd.args {
+                                if ad.name == a.name { known = true }
+                            }
+                            if !known {
+                                errors.push(error_at("unknown argument '${a.name}' on field '${type_name}.${f.name}'", "GRAPHQL_VALIDATION_FAILED", f.line, f.column))
+                            }
+                        }
+                        for ad in fd.args {
+                            if is_non_null(ad.type_name) && !ad.has_default {
+                                let present = false
+                                for a in f.args {
+                                    if a.name == ad.name { present = true }
+                                }
+                                if !present {
+                                    errors.push(error_at("field '${type_name}.${f.name}' requires argument '${ad.name}' of type '${ad.type_name}'", "GRAPHQL_VALIDATION_FAILED", f.line, f.column))
+                                }
+                            }
+                        }
+                        let base = base_type(fd.type_name)
+                        let target = schema.find_type(base)
+                        match target {
+                            .None => errors.push(error_at("field '${type_name}.${f.name}' has unknown type '${base}'", "GRAPHQL_VALIDATION_FAILED", f.line, f.column)),
+                            .Some(td) => {
+                                if td.kind == "object" || td.kind == "interface" || td.kind == "union" {
+                                    if f.selections.is_empty() {
+                                        errors.push(error_at("field '${f.name}' of type '${fd.type_name}' requires a selection set", "GRAPHQL_VALIDATION_FAILED", f.line, f.column))
+                                    } else {
+                                        validate_selections(schema, doc, base, f.selections, visited, mut errors, mut used_vars)
+                                    }
+                                } else if !f.selections.is_empty() {
+                                    errors.push(error_at("field '${f.name}' of type '${fd.type_name}' must not have a selection set", "GRAPHQL_VALIDATION_FAILED", f.line, f.column))
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+            .Spread(name, dirs) => {
+                validate_directives(dirs, mut errors, mut used_vars)
+                if visited.contains(name) {
+                    errors.push(gql_error("fragment cycle detected through '${name}'", "GRAPHQL_VALIDATION_FAILED"))
+                } else {
+                    match find_fragment(doc, name) {
+                        .None => errors.push(gql_error("unknown fragment '${name}'", "GRAPHQL_VALIDATION_FAILED")),
+                        .Some(frag) => {
+                            validate_directives(frag.directives, mut errors, mut used_vars)
+                            if schema.find_type(frag.type_condition).is_none() {
+                                errors.push(gql_error("fragment '${name}' is on unknown type '${frag.type_condition}'", "GRAPHQL_VALIDATION_FAILED"))
+                            } else {
+                                let next = visited.clone()
+                                next.push(name.clone())
+                                validate_selections(schema, doc, frag.type_condition, frag.selections, next, mut errors, mut used_vars)
+                            }
+                        },
+                    }
+                }
+            },
+            .Inline(condition, dirs, sels) => {
+                validate_directives(dirs, mut errors, mut used_vars)
+                if !condition.is_empty() && schema.find_type(condition).is_none() {
+                    errors.push(gql_error("inline fragment is on unknown type '${condition}'", "GRAPHQL_VALIDATION_FAILED"))
+                } else {
+                    let next_type = if condition.is_empty() { type_name.clone() } else { condition.clone() }
+                    validate_selections(schema, doc, next_type, sels, visited, mut errors, mut used_vars)
+                }
+            },
+        }
+    }
+}
+
+fn select_operation(doc: Document, operation_name: str) -> Result<Operation, GqlError> {
+    if operation_name.is_empty() {
+        if doc.operations.len() == 1 {
+            return .Ok(doc.operations[0].clone())
+        }
+        return .Err(gql_error("operation name is required when a document contains more than one operation", "GRAPHQL_VALIDATION_FAILED"))
+    }
+    for op in doc.operations {
+        if op.name == operation_name { return .Ok(op.clone()) }
+    }
+    .Err(gql_error("unknown operation '${operation_name}'", "GRAPHQL_VALIDATION_FAILED"))
+}
+
+pub fn validate(schema: Schema, doc: Document, operation_name: str, lim: Limits) -> Vec<GqlError> {
+    let errors = Vec.new<GqlError>()
+    let op = match select_operation(doc, operation_name) {
+        .Ok(v) => v,
+        .Err(e) => {
+            errors.push(e)
+            return errors
+        },
+    }
+    let root = root_type_for(schema, op.kind)
+    if root.is_empty() || schema.find_type(root).is_none() {
+        errors.push(gql_error("schema does not define a ${op.kind} root type", "GRAPHQL_VALIDATION_FAILED"))
+        return errors
+    }
+    let measure_errors = Vec.new<GqlError>()
+    let m = measure_selections(doc, op.selections, 1, Vec.new<str>(), mut measure_errors)
+    for e in measure_errors { errors.push(e.clone()) }
+    if lim.max_depth > 0 && m.depth > lim.max_depth {
+        errors.push(gql_error("query depth ${m.depth} exceeds the maximum depth of ${lim.max_depth}", "DEPTH_LIMIT_EXCEEDED"))
+    }
+    if lim.max_complexity > 0 && m.complexity > lim.max_complexity {
+        errors.push(gql_error("query complexity ${m.complexity} exceeds the maximum complexity of ${lim.max_complexity}", "COMPLEXITY_LIMIT_EXCEEDED"))
+    }
+    let used_vars = Vec.new<str>()
+    validate_directives(op.directives, mut errors, mut used_vars)
+    validate_selections(schema, doc, root, op.selections, Vec.new<str>(), mut errors, mut used_vars)
+    for v in used_vars {
+        let defined = false
+        for vd in op.variables {
+            if vd.name == v { defined = true }
+        }
+        if !defined {
+            errors.push(gql_error("variable '$${v}' is not defined by this operation", "GRAPHQL_VALIDATION_FAILED"))
+        }
+    }
+    for vd in op.variables {
+        if schema.find_type(base_type(vd.type_name)).is_none() {
+            errors.push(gql_error("variable '$${vd.name}' has unknown type '${vd.type_name}'", "GRAPHQL_VALIDATION_FAILED"))
+        }
+        if !used_vars.contains(vd.name) {
+            errors.push(gql_error("variable '$${vd.name}' is defined but never used", "GRAPHQL_VALIDATION_FAILED"))
+        }
+    }
+    errors
+}
+
+// ---------- execution ----------
+
+struct Exec {
+    schema: Schema
+    doc: Document
+    variables: Value
+    resolvers: Resolvers
+    context: Value
+    errors: Vec<GqlError>
+}
+
+fn directives_allow(directives: Vec<Directive>, variables: Value) -> bool {
+    for d in directives {
+        for a in d.args {
+            if a.name == "if" {
+                let v = coerce_input(a.value, variables)
+                let flag = match v { .Bool(b) => b, _ => false }
+                if d.name == "skip" && flag { return false }
+                if d.name == "include" && !flag { return false }
+            }
+        }
+    }
+    true
+}
+
+// Groups fields by response key, expanding fragments that apply to
+// the current type and merging sub-selections of repeated fields.
+fn merge_field(mut ex: Exec, mut grouped: Vec<(Field, str)>, f: Field, field_type: str) {
+    let i: u64 = 0
+    loop {
+        if i >= grouped.len() { break }
+        if grouped[i].0.response_key() == f.response_key() {
+            if grouped[i].0.name != f.name {
+                ex.errors.push(error_at("fields conflict on response key '${f.response_key()}'", "GRAPHQL_VALIDATION_FAILED", f.line, f.column))
+            }
+            for sub in f.selections {
+                grouped[i].0.selections.push(sub.clone())
+            }
+            return
+        }
+        i = i + 1
+    }
+    grouped.push((f.clone(), field_type.clone()))
+}
+
+fn collect_fields(mut ex: Exec, type_name: str, selections: Vec<Selection>, visited: Vec<str>) -> Vec<(Field, str)> {
+    let grouped = Vec.new<(Field, str)>()
+    for sel in selections {
+        match sel {
+            .Field(f) => {
+                if directives_allow(f.directives, ex.variables) {
+                    merge_field(mut ex, mut grouped, f, type_name)
+                }
+            },
+            .Spread(name, dirs) => {
+                if !directives_allow(dirs, ex.variables) { continue }
+                if visited.contains(name) { continue }
+                match find_fragment(ex.doc, name) {
+                    .Some(frag) => {
+                        if directives_allow(frag.directives, ex.variables) && condition_applies(ex.schema, frag.type_condition, type_name) {
+                            let next = visited.clone()
+                            next.push(name.clone())
+                            let inner = collect_fields(mut ex, frag.type_condition, frag.selections, next)
+                            for pair in inner {
+                                merge_field(mut ex, mut grouped, pair.0, pair.1)
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .Inline(condition, dirs, sels) => {
+                if !directives_allow(dirs, ex.variables) { continue }
+                if condition_applies(ex.schema, condition, type_name) {
+                    let inner_type = if condition.is_empty() { type_name.clone() } else { condition.clone() }
+                    let inner = collect_fields(mut ex, inner_type, sels, visited)
+                    for pair in inner {
+                        merge_field(mut ex, mut grouped, pair.0, pair.1)
+                    }
+                }
+            },
+        }
+    }
+    grouped
+}
+
+fn resolve_arguments(fd: FieldDef, f: Field, variables: Value) -> Value {
+    let pairs = Vec.new<(str, Value)>()
+    for ad in fd.args {
+        let found = false
+        let value = Value.Null
+        for a in f.args {
+            if a.name == ad.name {
+                match a.value {
+                    .Variable(name) => {
+                        if variables.has(name) {
+                            found = true
+                            value = variables.get(name)
+                        }
+                    },
+                    _ => {
+                        found = true
+                        value = coerce_input(a.value, variables)
+                    },
+                }
+            }
+        }
+        if found {
+            pairs.push((ad.name.clone(), value))
+        } else if ad.has_default {
+            pairs.push((ad.name.clone(), ad.default.clone()))
+        }
+    }
+    .Object(pairs)
+}
+
+struct Completed {
+    value: Value
+    bubble: bool
+}
+
+fn completed(value: Value) -> Completed { Completed { value: value.clone(), bubble: false } }
+fn bubbled() -> Completed { Completed { value: .Null, bubble: true } }
+
+fn path_text(path: Vec<Value>) -> str {
+    let parts = Vec.new<str>()
+    for p in path { parts.push(p.as_text()) }
+    std.text.join(parts, ".")
+}
+
+fn complete_value(mut ex: Exec, type_name: str, value: Value, selections: Vec<Selection>, path: Vec<Value>) -> Completed {
+    if is_non_null(type_name) {
+        if value.is_null() {
+            ex.errors.push(error_path("cannot return null for non-nullable field at '${path_text(path)}'", "NON_NULL_VIOLATION", path))
+            return bubbled()
+        }
+        let inner = complete_value(mut ex, inner_type(type_name), value, selections, path)
+        if inner.value.is_null() { return bubbled() }
+        return inner
+    }
+    if value.is_null() { return completed(.Null) }
+    if is_list_type(type_name) {
+        let item_type = inner_type(type_name)
+        let items = match value {
+            .List(xs) => xs.clone(),
+            _ => {
+                let single = Vec.new<Value>()
+                single.push(value.clone())
+                single
+            },
+        }
+        let out = Vec.new<Value>()
+        let i: u64 = 0
+        loop {
+            if i >= items.len() { break }
+            let item_path = path.clone()
+            item_path.push(.Int(i.to_i64()))
+            let done = complete_value(mut ex, item_type, items[i], selections, item_path)
+            if done.bubble { return bubbled() }
+            out.push(done.value)
+            i = i + 1
+        }
+        return completed(.List(out))
+    }
+    let base = base_type(type_name)
+    let td = match ex.schema.find_type(base) {
+        .Some(v) => v,
+        .None => {
+            ex.errors.push(error_path("unknown type '${base}'", "GRAPHQL_VALIDATION_FAILED", path))
+            return completed(.Null)
+        },
+    }
+    if td.kind == "object" || td.kind == "interface" || td.kind == "union" {
+        let concrete = base.clone()
+        let declared = value.get("__typename")
+        match declared {
+            .Text(s) => {
+                if ex.schema.find_type(s).is_some() { concrete = s.clone() }
+            },
+            _ => {},
+        }
+        if td.kind == "union" && !td.enum_values.contains(concrete) && concrete == base {
+            ex.errors.push(error_path("value at '${path_text(path)}' does not name a member type of union '${base}' through __typename", "ABSTRACT_TYPE_RESOLUTION_FAILED", path))
+            return completed(.Null)
+        }
+        return execute_selection_set(mut ex, concrete, value, selections, path)
+    }
+    if td.kind == "enum" {
+        match value {
+            .Text(s) => {
+                if td.enum_values.contains(s) { return completed(.Text(s.clone())) }
+                ex.errors.push(error_path("value '${s}' is not a member of enum '${base}'", "ENUM_COERCION_FAILED", path))
+                return completed(.Null)
+            },
+            _ => {
+                ex.errors.push(error_path("enum '${base}' requires a string value", "ENUM_COERCION_FAILED", path))
+                return completed(.Null)
+            },
+        }
+    }
+    // Scalars.
+    if base == "String" {
+        match value {
+            .Text(s) => return completed(.Text(s.clone())),
+            _ => {
+                ex.errors.push(error_path("String cannot represent a non-string value at '${path_text(path)}'", "SCALAR_COERCION_FAILED", path))
+                return completed(.Null)
+            },
+        }
+    }
+    if base == "ID" {
+        match value {
+            .Text(s) => return completed(.Text(s.clone())),
+            .Int(n) => return completed(.Text("${n}")),
+            _ => {
+                ex.errors.push(error_path("ID cannot represent this value at '${path_text(path)}'", "SCALAR_COERCION_FAILED", path))
+                return completed(.Null)
+            },
+        }
+    }
+    if base == "Int" {
+        match value {
+            .Int(n) => return completed(.Int(n)),
+            .Float(f) => {
+                if f - f.to_i64().to_f64() == 0.0 { return completed(.Int(f.to_i64())) }
+                ex.errors.push(error_path("Int cannot represent a non-integer value at '${path_text(path)}'", "SCALAR_COERCION_FAILED", path))
+                return completed(.Null)
+            },
+            _ => {
+                ex.errors.push(error_path("Int cannot represent a non-integer value at '${path_text(path)}'", "SCALAR_COERCION_FAILED", path))
+                return completed(.Null)
+            },
+        }
+    }
+    if base == "Float" {
+        match value {
+            .Float(f) => return completed(.Float(f)),
+            .Int(n) => return completed(.Float(n.to_f64())),
+            _ => {
+                ex.errors.push(error_path("Float cannot represent a non-numeric value at '${path_text(path)}'", "SCALAR_COERCION_FAILED", path))
+                return completed(.Null)
+            },
+        }
+    }
+    if base == "Boolean" {
+        match value {
+            .Bool(b) => return completed(.Bool(b)),
+            _ => {
+                ex.errors.push(error_path("Boolean cannot represent a non-boolean value at '${path_text(path)}'", "SCALAR_COERCION_FAILED", path))
+                return completed(.Null)
+            },
+        }
+    }
+    completed(value)
+}
+
+fn execute_selection_set(mut ex: Exec, type_name: str, parent: Value, selections: Vec<Selection>, path: Vec<Value>) -> Completed {
+    let fields = collect_fields(mut ex, type_name, selections, Vec.new<str>())
+    let pairs = Vec.new<(str, Value)>()
+    for pair in fields {
+        let f = pair.0
+        let field_type = pair.1
+        let key = f.response_key()
+        let field_path = path.clone()
+        field_path.push(.Text(key.clone()))
+        let fd = match field_def_for(ex.schema, field_type, f.name) {
+            .Some(v) => v,
+            .None => {
+                ex.errors.push(error_path("cannot query field '${f.name}' on type '${type_name}'", "GRAPHQL_VALIDATION_FAILED", field_path))
+                pairs.push((key, .Null))
+                continue
+            },
+        }
+        let args = resolve_arguments(fd, f, ex.variables)
+        let raw: Value = Value.Null
+        let failed = false
+        if f.name == "__typename" {
+            raw = Value.Text(type_name.clone())
+        } else if f.name == "__schema" && type_name == ex.schema.query_type {
+            raw = schema_value(ex.schema).clone()
+        } else if f.name == "__type" && type_name == ex.schema.query_type {
+            let wanted = args.get("name").as_text()
+            match ex.schema.find_type(wanted) {
+                .Some(td) => raw = type_value(ex.schema, td).clone(),
+                .None => raw = Value.Null,
+            }
+        } else {
+            match ex.resolvers.find(field_type, f.name) {
+                .Some(handler) => {
+                    match handler(parent, args, ex.context) {
+                        .Ok(v) => raw = v.clone(),
+                        .Err(message) => {
+                            ex.errors.push(error_path(message.clone(), "FIELD_ERROR", field_path.clone()))
+                            failed = true
+                        },
+                    }
+                },
+                .None => {
+                    // Default resolution reads the field from the parent
+                    // object. A parent field holding an object with a
+                    // "__args" entry is not special-cased; resolvers
+                    // registered for the field take precedence.
+                    raw = parent.get(f.name).clone()
+                },
+            }
+        }
+        if failed {
+            if is_non_null(fd.type_name) { return bubbled() }
+            pairs.push((key, .Null))
+            continue
+        }
+        let done = complete_value(mut ex, fd.type_name, raw, f.selections, field_path)
+        if done.bubble {
+            if is_non_null(fd.type_name) { return bubbled() }
+            pairs.push((key, .Null))
+        } else {
+            pairs.push((key, done.value))
+        }
+    }
+    completed(.Object(pairs))
+}
+
+fn coerce_variables(op: Operation, provided: Value) -> Result<Value, Vec<GqlError>> {
+    let errors = Vec.new<GqlError>()
+    let pairs = Vec.new<(str, Value)>()
+    for vd in op.variables {
+        if provided.has(vd.name) {
+            let v = provided.get(vd.name)
+            if v.is_null() && is_non_null(vd.type_name) {
+                errors.push(gql_error("variable '$${vd.name}' of non-null type '${vd.type_name}' must not be null", "BAD_USER_INPUT"))
+            } else {
+                pairs.push((vd.name.clone(), v))
+            }
+        } else if vd.has_default {
+            pairs.push((vd.name.clone(), coerce_input(vd.default, Value.Null)))
+        } else if is_non_null(vd.type_name) {
+            errors.push(gql_error("variable '$${vd.name}' of required type '${vd.type_name}' was not provided", "BAD_USER_INPUT"))
+        }
+    }
+    if errors.is_empty() {
+        return .Ok(.Object(pairs))
+    }
+    .Err(errors)
+}
+
+pub fn execute(schema: Schema, doc: Document, root: Value, variables: Value, operation_name: str, resolvers: Resolvers, context: Value, lim: Limits) -> Response {
+    let op = match select_operation(doc, operation_name) {
+        .Ok(v) => v,
+        .Err(e) => return request_error([e]),
+    }
+    let validation = validate(schema, doc, operation_name, lim)
+    if !validation.is_empty() {
+        return request_error(validation)
+    }
+    let vars = match coerce_variables(op, variables) {
+        .Ok(v) => v,
+        .Err(errors) => return request_error(errors),
+    }
+    if !directives_allow(op.directives, vars) {
+        return Response { data: .Object(Vec.new<(str, Value)>()), has_data: true, errors: Vec.new<GqlError>() }
+    }
+    let ex = Exec { schema: schema.clone(), doc: doc.clone(), variables: vars, resolvers: resolvers.clone(), context: context.clone(), errors: Vec.new<GqlError>() }
+    let root_type = root_type_for(schema, op.kind)
+    let done = execute_selection_set(mut ex, root_type, root, op.selections, Vec.new<Value>())
+    Response { data: done.value, has_data: true, errors: ex.errors.clone() }
+}
+
+pub fn execute_query(schema: Schema, query: str, root: Value, variables: Value, operation_name: str, resolvers: Resolvers, context: Value, lim: Limits) -> Response {
+    match parse_document(query) {
+        .Err(e) => request_error([e]),
+        .Ok(doc) => execute(schema, doc, root, variables, operation_name, resolvers, context, lim),
+    }
+}
+
+// Convenience entry point: variables as a JSON object string (or an
+// empty string), response as a JSON string.
+pub fn execute_json(schema: Schema, query: str, root: Value, variables_json: str, operation_name: str, resolvers: Resolvers, context: Value, lim: Limits) -> str {
+    let variables = Value.Object(Vec.new<(str, Value)>())
+    if !variables_json.trim().is_empty() {
+        match parse_json(variables_json) {
+            .Ok(v) => variables = v,
+            .Err(message) => return response_json(request_error([gql_error("variables are not valid JSON: ${message}", "BAD_USER_INPUT")])),
+        }
+    }
+    response_json(execute_query(schema, query, root, variables, operation_name, resolvers, context, lim))
+}
+
+// ---------- introspection values ----------
+
+fn kind_name(kind: str) -> str {
+    if kind == "object" { "OBJECT" }
+    else if kind == "interface" { "INTERFACE" }
+    else if kind == "union" { "UNION" }
+    else if kind == "enum" { "ENUM" }
+    else if kind == "input" { "INPUT_OBJECT" }
+    else { "SCALAR" }
+}
+
+fn type_ref_value(schema: Schema, type_name: str) -> Value {
+    let t = type_name.trim()
+    if t.ends_with("!") {
+        return obj([
+            ("kind", text("NON_NULL")),
+            ("name", .Null),
+            ("description", .Null),
+            ("ofType", type_ref_value(schema, t[0..t.len() - 1].clone())),
+            ("fields", .Null),
+            ("interfaces", .Null),
+            ("possibleTypes", .Null),
+            ("enumValues", .Null),
+            ("inputFields", .Null),
+            ("specifiedByURL", .Null),
+        ])
+    }
+    if t.starts_with("[") && t.ends_with("]") {
+        return obj([
+            ("kind", text("LIST")),
+            ("name", .Null),
+            ("description", .Null),
+            ("ofType", type_ref_value(schema, t[1..t.len() - 1].clone())),
+            ("fields", .Null),
+            ("interfaces", .Null),
+            ("possibleTypes", .Null),
+            ("enumValues", .Null),
+            ("inputFields", .Null),
+            ("specifiedByURL", .Null),
+        ])
+    }
+    match schema.find_type(t) {
+        .Some(td) => obj([
+            ("kind", text(kind_name(td.kind))),
+            ("name", text(td.name)),
+            ("description", if td.description.is_empty() { .Null } else { text(td.description) }),
+            ("ofType", .Null),
+            ("fields", .Null),
+            ("interfaces", .Null),
+            ("possibleTypes", .Null),
+            ("enumValues", .Null),
+            ("inputFields", .Null),
+            ("specifiedByURL", .Null),
+        ]),
+        .None => obj([
+            ("kind", text("SCALAR")),
+            ("name", text(t)),
+            ("description", .Null),
+            ("ofType", .Null),
+            ("fields", .Null),
+            ("interfaces", .Null),
+            ("possibleTypes", .Null),
+            ("enumValues", .Null),
+            ("inputFields", .Null),
+            ("specifiedByURL", .Null),
+        ]),
+    }
+}
+
+fn input_value_value(schema: Schema, ad: ArgDef) -> Value {
+    obj([
+        ("name", text(ad.name)),
+        ("description", if ad.description.is_empty() { .Null } else { text(ad.description) }),
+        ("type", type_ref_value(schema, ad.type_name)),
+        ("defaultValue", if ad.has_default { text(value_json(ad.default)) } else { .Null }),
+        ("isDeprecated", boolean(false)),
+        ("deprecationReason", .Null),
+    ])
+}
+
+fn field_value(schema: Schema, fd: FieldDef) -> Value {
+    let args = Vec.new<Value>()
+    for ad in fd.args { args.push(input_value_value(schema, ad)) }
+    obj([
+        ("name", text(fd.name)),
+        ("description", if fd.description.is_empty() { .Null } else { text(fd.description) }),
+        ("args", .List(args)),
+        ("type", type_ref_value(schema, fd.type_name)),
+        ("isDeprecated", boolean(false)),
+        ("deprecationReason", .Null),
+    ])
+}
+
+fn type_value(schema: Schema, td: TypeDef) -> Value {
+    let fields = Value.Null
+    if td.kind == "object" || td.kind == "interface" {
+        let items = Vec.new<Value>()
+        for fd in td.fields { items.push(field_value(schema, fd)) }
+        fields = .List(items)
+    }
+    let input_fields = Value.Null
+    if td.kind == "input" {
+        let items = Vec.new<Value>()
+        for fd in td.fields {
+            let dflt = Value.Null
+            let has = false
+            for ad in fd.args {
+                if ad.name == "__default" {
+                    dflt = ad.default.clone()
+                    has = true
+                }
+            }
+            items.push(input_value_value(schema, ArgDef { name: fd.name.clone(), type_name: fd.type_name.clone(), default: dflt, has_default: has, description: fd.description.clone() }))
+        }
+        input_fields = .List(items)
+    }
+    let enum_values = Value.Null
+    if td.kind == "enum" {
+        let items = Vec.new<Value>()
+        for v in td.enum_values {
+            items.push(obj([
+                ("name", text(v)),
+                ("description", .Null),
+                ("isDeprecated", boolean(false)),
+                ("deprecationReason", .Null),
+            ]))
+        }
+        enum_values = .List(items)
+    }
+    let interfaces = Value.Null
+    if td.kind == "object" || td.kind == "interface" {
+        let items = Vec.new<Value>()
+        for name in td.interfaces {
+            match schema.find_type(name) {
+                .Some(it) => items.push(type_ref_value(schema, name)),
+                .None => {},
+            }
+        }
+        interfaces = .List(items)
+    }
+    let possible = Value.Null
+    if td.kind == "union" {
+        let items = Vec.new<Value>()
+        for name in td.enum_values {
+            match schema.find_type(name) {
+                .Some(mt) => items.push(type_ref_value(schema, name)),
+                .None => {},
+            }
+        }
+        possible = .List(items)
+    } else if td.kind == "interface" {
+        let items = Vec.new<Value>()
+        for t in schema.types {
+            if t.interfaces.contains(td.name) {
+                items.push(type_ref_value(schema, t.name))
+            }
+        }
+        possible = .List(items)
+    }
+    obj([
+        ("kind", text(kind_name(td.kind))),
+        ("name", text(td.name)),
+        ("description", if td.description.is_empty() { .Null } else { text(td.description) }),
+        ("fields", fields),
+        ("interfaces", interfaces),
+        ("possibleTypes", possible),
+        ("enumValues", enum_values),
+        ("inputFields", input_fields),
+        ("ofType", .Null),
+        ("specifiedByURL", .Null),
+    ])
+}
+
+fn directive_value(schema: Schema, name: str, description: str) -> Value {
+    obj([
+        ("name", text(name)),
+        ("description", text(description)),
+        ("locations", .List([text("FIELD"), text("FRAGMENT_SPREAD"), text("INLINE_FRAGMENT")])),
+        ("args", .List([input_value_value(schema, arg("if", "Boolean!"))])),
+        ("isRepeatable", boolean(false)),
+    ])
+}
+
+fn schema_value(schema: Schema) -> Value {
+    let types = Vec.new<Value>()
+    for name in ["String", "Int", "Float", "Boolean", "ID"] {
+        match builtin_type(name) {
+            .Some(td) => types.push(type_value(schema, td)),
+            .None => {},
+        }
+    }
+    for td in schema.types {
+        types.push(type_value(schema, td))
+    }
+    for name in ["__Schema", "__Type", "__Field", "__InputValue", "__EnumValue", "__Directive", "__TypeKind"] {
+        match builtin_type(name) {
+            .Some(td) => types.push(type_value(schema, td)),
+            .None => {},
+        }
+    }
+    let query = match schema.find_type(schema.query_type) {
+        .Some(td) => type_value(schema, td),
+        .None => Value.Null,
+    }
+    let mutation = Value.Null
+    if !schema.mutation_type.is_empty() {
+        match schema.find_type(schema.mutation_type) {
+            .Some(td) => mutation = type_value(schema, td),
+            .None => {},
+        }
+    }
+    let subscription = Value.Null
+    if !schema.subscription_type.is_empty() {
+        match schema.find_type(schema.subscription_type) {
+            .Some(td) => subscription = type_value(schema, td),
+            .None => {},
+        }
+    }
+    obj([
+        ("description", .Null),
+        ("types", .List(types)),
+        ("queryType", query),
+        ("mutationType", mutation),
+        ("subscriptionType", subscription),
+        ("directives", .List([
+            directive_value(schema, "skip", "Directs the executor to skip this field or fragment when the argument is true."),
+            directive_value(schema, "include", "Directs the executor to include this field or fragment only when the argument is true."),
+        ])),
+    ])
+}
+
+// ---------- JSON ----------
+
+fn json_escape_into(mut out: str, s: str) {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 9 { out.push("\\t") }
+        else if b == 8 { out.push("\\b") }
+        else if b == 12 { out.push("\\f") }
+        else if b < 32 {
+            let hex = "0123456789abcdef"
+            out.push("\\u00")
+            out.push(hex[(b / 16).to_u64()..(b / 16).to_u64() + 1].clone())
+            out.push(hex[(b % 16).to_u64()..(b % 16).to_u64() + 1].clone())
+        } else {
+            out.push(s[i..i + 1].clone())
+        }
+        i = i + 1
+    }
+}
+
+fn value_json_into(mut out: str, v: Value) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) => out.push("${n}"),
+        .Float(f) => {
+            if f != f || f > 1.7976931348623157e308 || f < -1.7976931348623157e308 {
+                out.push("null")
+            } else {
+                out.push("${f}")
+            }
+        },
+        .Text(s) => {
+            out.push("\"")
+            json_escape_into(mut out, s)
+            out.push("\"")
+        },
+        .List(items) => {
+            out.push("[")
+            let i: u64 = 0
+            loop {
+                if i >= items.len() { break }
+                if i > 0 { out.push(",") }
+                value_json_into(mut out, items[i])
+                i = i + 1
+            }
+            out.push("]")
+        },
+        .Object(pairs) => {
+            out.push("{")
+            let i: u64 = 0
+            loop {
+                if i >= pairs.len() { break }
+                if i > 0 { out.push(",") }
+                out.push("\"")
+                json_escape_into(mut out, pairs[i].0)
+                out.push("\":")
+                value_json_into(mut out, pairs[i].1)
+                i = i + 1
+            }
+            out.push("}")
+        },
+    }
+}
+
+pub fn value_json(v: Value) -> str {
+    let out = ""
+    value_json_into(mut out, v)
+    out
+}
+
+fn error_json(e: GqlError) -> str {
+    let out = "{\"message\":"
+    out.push(value_json(text(e.message)))
+    if e.line > 0 {
+        out.push(",\"locations\":[{\"line\":${e.line},\"column\":${e.column}}]")
+    }
+    if !e.path.is_empty() {
+        out.push(",\"path\":")
+        out.push(value_json(.List(e.path.clone())))
+    }
+    out.push(",\"extensions\":{\"code\":")
+    out.push(value_json(text(e.code)))
+    out.push("}}")
+    out
+}
+
+// The standard response envelope: "data" when execution ran (null
+// when a non-null root field bubbled), "errors" when any error was
+// recorded, each error carrying message, locations and path when
+// known, and an extensions.code.
+pub fn response_json(r: Response) -> str {
+    let out = "{"
+    let wrote = false
+    if r.has_data {
+        out.push("\"data\":")
+        out.push(value_json(r.data))
+        wrote = true
+    }
+    if !r.errors.is_empty() {
+        if wrote { out.push(",") }
+        out.push("\"errors\":[")
+        let i: u64 = 0
+        loop {
+            if i >= r.errors.len() { break }
+            if i > 0 { out.push(",") }
+            out.push(error_json(r.errors[i]))
+            i = i + 1
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+pub fn parse_json(source: str) -> Result<Value, str> {
+    let p = Parser.new(source)
+    let v = json_value(mut p)
+    p.skip_json()
+    if p.error.is_empty() && p.pos < p.src.len() {
+        p.fail("trailing characters after JSON value")
+    }
+    if !p.error.is_empty() {
+        let lc = line_column(p.src, p.error_pos)
+        return .Err("${p.error} at line ${lc.0} column ${lc.1}")
+    }
+    .Ok(v)
+}
+
+fn json_value(mut p: Parser) -> Value {
+    p.skip_json()
+    let b = p.peek()
+    if b == 123 {
+        p.pos = p.pos + 1
+        let pairs = Vec.new<(str, Value)>()
+        p.skip_json()
+        if p.peek() == 125 {
+            p.pos = p.pos + 1
+            return .Object(pairs)
+        }
+        loop {
+            p.skip_json()
+            if p.peek() != 34 {
+                p.fail("expected an object key")
+                break
+            }
+            let key = p.string()
+            p.skip_json()
+            if p.peek() != 58 {
+                p.fail("expected ':' in object")
+                break
+            }
+            p.pos = p.pos + 1
+            let v = json_value(mut p)
+            pairs.push((key, v))
+            p.skip_json()
+            if p.peek() == 44 {
+                p.pos = p.pos + 1
+                continue
+            }
+            if p.peek() == 125 {
+                p.pos = p.pos + 1
+                break
+            }
+            p.fail("expected ',' or '}' in object")
+            break
+        }
+        return .Object(pairs)
+    }
+    if b == 91 {
+        p.pos = p.pos + 1
+        let items = Vec.new<Value>()
+        p.skip_json()
+        if p.peek() == 93 {
+            p.pos = p.pos + 1
+            return .List(items)
+        }
+        loop {
+            items.push(json_value(mut p))
+            p.skip_json()
+            if p.peek() == 44 {
+                p.pos = p.pos + 1
+                continue
+            }
+            if p.peek() == 93 {
+                p.pos = p.pos + 1
+                break
+            }
+            p.fail("expected ',' or ']' in array")
+            break
+        }
+        return .List(items)
+    }
+    if b == 34 { return .Text(p.string()) }
+    if b == 45 || (b >= 48 && b <= 57) {
+        return coerce_input(p.number(), Value.Null)
+    }
+    let word = p.name()
+    if word == "true" { return .Bool(true) }
+    if word == "false" { return .Bool(false) }
+    if word == "null" { return .Null }
+    p.fail("expected a JSON value")
+    .Null
+}

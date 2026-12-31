@@ -1,0 +1,54 @@
+namespace bloodstack_graphql
+
+// Runnable example: define a schema in SDL, register one resolver,
+// and execute a query with a variable, an alias, and a fragment.
+// Run with: blood run
+
+fn resolve_user(parent: Value, args: Value, context: Value) -> Result<Value, str> {
+    let wanted = args.get("id").as_text()
+    for user in match context.get("users") { .List(xs) => xs, _ => Vec.new<Value>() } {
+        if user.get("id").as_text() == wanted {
+            return .Ok(user.clone())
+        }
+    }
+    .Err("no user with id ${wanted}")
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let schema = match parse_schema("
+        enum Role { ADMIN MEMBER }
+        type User {
+            id: ID!
+            name: String!
+            role: Role!
+            friends(first: Int = 10): [User!]!
+        }
+        type Query {
+            user(id: ID!): User
+            viewer: User
+        }
+    ") {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.write_out("schema error: ${e.message}\n")?
+            return
+        },
+    }
+    let ana = obj([("id", text("1")), ("name", text("Ana")), ("role", text("ADMIN")), ("friends", .List(Vec.new<Value>()))])
+    let budi = obj([("id", text("2")), ("name", text("Budi")), ("role", text("MEMBER")), ("friends", .List([ana.clone()]))])
+    let context = obj([("users", .List([ana.clone(), budi.clone()]))])
+    let root = obj([("viewer", budi.clone())])
+    let resolvers = Resolvers.new()
+    resolvers.add("Query", "user", resolve_user)
+    let query = "
+        query GetUser($$id: ID!) {
+            me: user(id: $$id) { ...UserBits friends { name } }
+            viewer { name }
+        }
+        fragment UserBits on User { id name role }
+    "
+    let out = execute_json(schema, query, root, "{\"id\": \"2\"}", "GetUser", resolvers, context, default_limits())
+    std.sys.Stdio.write_out("${out}\n")?
+    let intro = execute_json(schema, "{ __type(name: \"User\") { name kind fields { name type { kind name ofType { kind name } } } } }", root, "", "", resolvers, context, default_limits())
+    std.sys.Stdio.write_out("${intro}\n")?
+}

@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_graphql; not part of the library.
+Package {
+    name: "bloodstack_graphql_example"
+    version: "0.1.0"
+    entry: "bloodstack_graphql.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "bloodstack_graphql", source: .Path { path: ".." }, caps: [] }
+    ]
+}
