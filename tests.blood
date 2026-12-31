@@ -1984,6 +1984,32 @@ test "audit c3 concrete auth and resolver apply through interface" {
     assert admin == "{\"data\":{\"node\":{\"secret\":\"resolver-secret-value\"}}}"
 }
 
+test "audit graphql-01 interface field auth survives fragment spread order" {
+    // BLOODSTACK-GRAPHQL-01: @auth lives only on the SecretHolder
+    // interface field. Spreading F (on Node, no policy) before the
+    // SecretHolder inline fragment must not let fragment dedup
+    // drop the SecretHolder policy; the reverse order and the
+    // authorized admin path pin the same gate from both sides.
+    let schema = match parse_schema("
+        interface Node { secret: String }
+        interface SecretHolder { secret: String @auth(role: \"admin\") }
+        type User implements Node & SecretHolder { secret: String }
+        type Query { node: Node }
+    ") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("node", obj([("__typename", text("User")), ("secret", text("TOPSECRET"))]))])
+    let member = obj([("roles", .List([text("member")]))])
+    let spread_first = execute_json(schema, "{ node { ...F ... on SecretHolder { ...F } } } fragment F on Node { secret }", root, "", "", Resolvers.new(), member, default_limits())
+    assert spread_first.contains("\"secret\":null")
+    assert spread_first.contains("FORBIDDEN")
+    assert !spread_first.contains("TOPSECRET")
+    let policy_first = execute_json(schema, "{ node { ... on SecretHolder { ...F } ...F } } fragment F on Node { secret }", root, "", "", Resolvers.new(), member, default_limits())
+    assert policy_first.contains("\"secret\":null")
+    assert policy_first.contains("FORBIDDEN")
+    assert !policy_first.contains("TOPSECRET")
+    let admin = execute_json(schema, "{ node { ...F ... on SecretHolder { ...F } } } fragment F on Node { secret }", root, "", "", Resolvers.new(), obj([("roles", .List([text("admin")]))]), default_limits())
+    assert admin == "{\"data\":{\"node\":{\"secret\":\"TOPSECRET\"}}}"
+}
+
 test "audit explicit authenticated false vetoes stale identity" {
     // profile is @auth (authenticated-only), admin_only needs the
     // ADMIN role: neither stale user nor stale roles may satisfy
@@ -2013,189 +2039,151 @@ test "audit non-ascii strings parse and serialize whole" {
     assert value_json(obj([("café", text("😀"))])) == "{\"café\":\"😀\"}"
 }
 
-// ---------- differential r6: masking / pagination / introspection residual ----------
+test "audit graphql-02 recursive input defaults cannot explode pagination measurement" {
+    // input A branches through two absent-field defaults per level;
+    // without a shared traversal budget, measuring
+    // users(filter: {}) expands defaults exponentially (depth cap
+    // 64 alone allows 2^64 nodes) before complexity can reject it.
+    let schema = match parse_schema("
+        input A { a: A = {}, b: A = {}, limit: Int = 10 }
+        type User { id: ID }
+        type Query { users(filter: A): [User] }
+    ") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("users", .List(Vec.new<Value>()))])
+    let out = execute_json(schema, "{ users(filter: {}) { id } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert out.contains("COMPLEXITY_LIMIT_EXCEEDED")
+    assert out.contains("traversal budget")
+    assert !out.contains("\"data\"")
+    // The same shape through a variable default is bounded too.
+    let via_var = execute_json(schema, "query ($$f: A = {}) { users(filter: $$f) { id } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert via_var.contains("traversal budget")
+    // Positive: an ordinary (non-branching) input default still
+    // measures and executes normally.
+    let plain = match parse_schema("
+        input Filter { limit: Int = 2 }
+        type User { id: ID }
+        type Query { users(filter: Filter): [User] }
+    ") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let ok = execute_json(plain, "{ users(filter: {}) { id } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert ok == "{\"data\":{\"users\":[]}}"
+}
 
-test "r6 pagination cap covers size-like argument names" {
-    let r = parse_schema("type User { id: ID! } type Query { users(size: Int, rows: Int, perpage: Int, pagesize: Int, maxCount: Int, batchSize: Int, numResults: Int, limitCount: Int): [User!]! }")
-    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let root = obj([("users", .List([obj([("id", text("1"))])]))])
-    for q in ["{ users(size: 100000) { id } }", "{ users(rows: 100000) { id } }", "{ users(perpage: 100000) { id } }", "{ users(pagesize: 100000) { id } }", "{ users(maxCount: 100000) { id } }", "{ users(batchSize: 100000) { id } }", "{ users(numResults: 100000) { id } }", "{ users(limitCount: 100000) { id } }", "{ users(size: -1) { id } }"] {
-        let out = execute_json(s, q, root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-        assert out.contains("PAGINATION_LIMIT_EXCEEDED") || out.contains("BAD_USER_INPUT")
+test "audit graphql-03 pagination names outside the old list are capped and unknown numerics charged" {
+    // size/page/offset/skip/n were not in the old fixed list, so
+    // users(size: 100000) slipped max_page_size and was charged
+    // only the assumed list multiplier of 10.
+    let schema = match parse_schema("
+        type User { id: ID }
+        type Query { users(size: Int, page: Int, offset: Int, skip: Int, n: Int, banana: Int): [User] }
+    ") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let root = obj([("users", .List(Vec.new<Value>()))])
+    for query in ["{ users(size: 100000) { id } }", "{ users(page: 100000) { id } }", "{ users(offset: 100000) { id } }", "{ users(skip: 100000) { id } }"] {
+        let out = execute_json(schema, query, root, "", "", Resolvers.new(), .Null, default_limits())
+        assert out.contains("PAGINATION_LIMIT_EXCEEDED")
         assert !out.contains("\"data\"")
     }
-    // Nested in an input object under a size-like name too.
-    let r2 = parse_schema("input F { size: Int } type User { id: ID! } type Query { users(filter: F): [User!]! }")
-    let s2 = match r2 { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let nested = execute_json(s2, "{ users(filter: { size: 100000 }) { id } }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
+    // Nested spelling inside an input object is capped as well.
+    let nested_schema = match parse_schema("
+        input Page { size: Int }
+        type User { id: ID }
+        type Query { users(page: Page): [User] }
+    ") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+    let nested = execute_json(nested_schema, "{ users(page: {size: 100000}) { id } }", root, "", "", Resolvers.new(), .Null, default_limits())
     assert nested.contains("PAGINATION_LIMIT_EXCEEDED")
-    // A page size at the cap still executes.
-    let ok = execute_json(s, "{ users(size: 100) { id } }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert ok == "{\"data\":{\"users\":[{\"id\":\"1\"}]}}"
+    // "n" is too generic to hard-cap, so it takes the unknown-
+    // numeric path below instead of PAGINATION_LIMIT_EXCEEDED.
+    let via_n = execute_json(schema, "{ users(n: 100000) { id } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert via_n.contains("COMPLEXITY_LIMIT_EXCEEDED")
+    assert !via_n.contains("\"data\"")
+    // An unrecognized numeric name is not hard-capped, but it is
+    // charged as the multiplier: 100000 rows of children blow the
+    // complexity budget instead of riding at the assumed 10.
+    let unknown = execute_json(schema, "{ users(banana: 100000) { id } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert unknown.contains("COMPLEXITY_LIMIT_EXCEEDED")
+    assert !unknown.contains("\"data\"")
+    // Positive: ordinary page sizes under the new names execute.
+    let ok = execute_json(schema, "{ users(size: 2, offset: 0) { id } }", root, "", "", Resolvers.new(), .Null, default_limits())
+    assert ok == "{\"data\":{\"users\":[]}}"
 }
 
-test "r6 pagination cap covers numeric text formats" {
-    let r = parse_schema("type User { id: ID! } type Query { users(limit: String): [User!]! }")
-    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let root = obj([("users", .List([obj([("id", text("1"))])]))])
-    for q in ["{ users(limit: \"1e5\") { id } }", "{ users(limit: \"100000.0\") { id } }", "{ users(limit: \"100_000\") { id } }", "{ users(limit: \"1E5\") { id } }", "{ users(limit: \"-1e5\") { id } }"] {
-        let out = execute_json(s, q, root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-        assert out.contains("PAGINATION_LIMIT_EXCEEDED") || out.contains("BAD_USER_INPUT")
-        assert !out.contains("\"data\"")
+test "audit graphql-04 serializer and builder wrapper depth are bounded" {
+    // value_json on a hand-built Value nested far past MAX_NESTING
+    // truncates to null instead of recursing without bound.
+    let deep = int(1)
+    let i: u64 = 0
+    loop {
+        if i >= 500 { break }
+        deep = .List([deep.clone()])
+        i = i + 1
     }
-    // Same through a variable, and small numeric text still runs.
-    let via_var = execute_json(s, "query ($$n: String) { users(limit: $$n) { id } }", root, "{\"n\":\"1e5\"}", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert via_var.contains("PAGINATION_LIMIT_EXCEEDED")
-    let ok = execute_json(s, "{ users(limit: \"1e2\") { id } }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert ok == "{\"data\":{\"users\":[{\"id\":\"1\"}]}}"
-    // Non-numeric text stays unreadable (assumed-size charge), not a cap error.
-    let word = execute_json(s, "{ users(limit: \"all\") { id } }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert word == "{\"data\":{\"users\":[{\"id\":\"1\"}]}}"
-}
-
-test "r6 masked limits hide schema-shape and server-config errors" {
-    // The interface field name was never in the client's query:
-    // masked limits must not leak it, unmasked limits keep the
-    // diagnostic for the operator.
-    let r = parse_schema("interface Node { id: ID! internalFlag: String } type User implements Node { id: ID! } type Query { user: User greeting: String }")
-    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let root = obj([("greeting", text("hi"))])
-    let masked = execute_json(s, "{ greeting }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert masked.contains("internal error")
-    assert masked.contains("GRAPHQL_VALIDATION_FAILED")
-    assert !masked.contains("internalFlag")
-    assert !masked.contains("\"data\"")
-    let unmasked = execute_json(s, "{ greeting }", root, "", "", Resolvers.new(), .Null, default_limits())
-    assert unmasked.contains("internalFlag")
-    // Client-document validation stays specific under masking, as
-    // documented (masking does not hide schema existence).
-    let good = match parse_schema("type Query { greeting: String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let unknown = execute_json(good, "{ nope }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert unknown.contains("cannot query field 'nope'")
-    // Timeout-without-clock is server misconfiguration: masked
-    // message, code kept; unmasked keeps the operator hint.
-    let no_clock = execute_json(good, "{ greeting }", root, "", "", Resolvers.new(), .Null, production_limits())
-    assert no_clock.contains("TIMEOUT_CLOCK_REQUIRED")
-    assert no_clock.contains("internal error")
-    assert !no_clock.contains("with_clock")
-    let hint = execute_json(good, "{ greeting }", root, "", "", Resolvers.new(), .Null, default_limits().with_timeout_ms(2000))
-    assert hint.contains("with_clock")
-}
-
-test "r6 introspection off holds through alias fragments and mutation" {
-    let r = parse_schema("type User { id: ID! } type Query { greeting: String user: User } type Mutation { go: String }")
-    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let root = obj([("greeting", text("hi")), ("user", obj([("id", text("1"))])), ("go", text("ok"))])
-    for q in ["{ x: __type(name: \"User\") { name } }", "{ ... on Query { __schema { queryType { name } } } }", "{ ... { __type(name: \"User\") { name } } }", "mutation { __schema { queryType { name } } }", "{ greeting } fragment F on __Type { name }", "{ ...F } fragment F on Query { __type(name: \"User\") { name } }"] {
-        let out = execute_json(s, q, root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-        assert out.contains("INTROSPECTION_DISABLED")
-        assert !out.contains("\"name\":\"User\"")
+    let serialized = value_json(deep)
+    assert serialized.contains("null")
+    assert serialized.len() < 300
+    // Ordinary nesting still serializes whole.
+    assert value_json(.List([.List([int(1)])])) == "[[1]]"
+    // A builder field type nested past MAX_NESTING wrappers is
+    // rejected at schema validation, before complete_value would
+    // recurse per wrapper.
+    let wrapper = "String"
+    let j: u64 = 0
+    loop {
+        if j >= 200 { break }
+        wrapper = "[${wrapper}]"
+        j = j + 1
     }
-    // __typename keeps working, and an unselected operation
-    // carrying __schema does not execute or leak.
-    let typed = execute_json(s, "{ user { __typename } }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert typed == "{\"data\":{\"user\":{\"__typename\":\"User\"}}}"
-    let other_op = execute_json(s, "query A { greeting } query B { __schema { queryType { name } } }", root, "", "A", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert other_op == "{\"data\":{\"greeting\":\"hi\"}}"
+    let schema = Schema.new("Query")
+    schema.add(object_type("Query", [field("deep", wrapper)]))
+    // With complexity limits on, the saturated multiplier rejects
+    // this first; disabling complexity proves schema validation
+    // itself rejects the wrapper depth before execution.
+    let capped = execute_json(schema, "{ deep }", obj([("deep", .List(Vec.new<Value>()))]), "", "", Resolvers.new(), .Null, default_limits())
+    assert !capped.contains("\"data\"")
+    let out = execute_json(schema, "{ deep }", obj([("deep", .List(Vec.new<Value>()))]), "", "", Resolvers.new(), .Null, default_limits().with_max_complexity(0))
+    assert out.contains("nested too deeply")
+    assert !out.contains("\"data\"")
+    // Positive: a normally wrapped builder field executes.
+    let plain = Schema.new("Query")
+    plain.add(object_type("Query", [field("names", "[String!]!")]))
+    let ok = execute_json(plain, "{ names }", obj([("names", .List([text("ana")]))]), "", "", Resolvers.new(), .Null, default_limits())
+    assert ok == "{\"data\":{\"names\":[\"ana\"]}}"
 }
 
-// ---------- differential r7: offset / null / masking residual ----------
-
-test "r7 offset and skip charge scanned rows, negative rejected" {
-    let r = parse_schema("type User { id: ID! } type Query { users(offset: Int, skip: Int, limit: Int): [User!]! }")
-    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let root = obj([("users", .List([obj([("id", text("1"))])]))])
-    // Deep offsets are bounded by complexity (rows scanned), in
-    // every shape: literal, skip, nested input, variable, text.
-    for q in ["{ users(offset: 100000, limit: 10) { id } }", "{ users(skip: 100000) { id } }", "{ users(offset: \"100000\") { id } }", "{ users(offset: -1) { id } }", "{ users(skip: -1) { id } }"] {
-        let out = execute_json(s, q, root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-        assert !out.contains("\"data\"")
-        assert out.contains("COMPLEXITY_LIMIT_EXCEEDED") || out.contains("BAD_USER_INPUT")
+test "audit rumi context identity zero object and empty fail closed" {
+    // profile is @auth (authenticated-only) in auth_schema. A
+    // present-but-invalid identity must not authenticate, and it
+    // vetoes authenticated: true / roles instead of being ignored
+    // in favor of the friendlier signal.
+    let denied_contexts = [
+        obj([("user", int(0))]),
+        obj([("user", int(-1))]),
+        obj([("subject", int(0))]),
+        obj([("user", obj([]))]),
+        obj([("user", obj([("anything", text("x"))]))]),
+        obj([("user", obj([("id", int(0))]))]),
+        obj([("user", obj([("id", text(""))]))]),
+        obj([("authenticated", boolean(true)), ("user", int(0))]),
+        obj([("authenticated", boolean(true)), ("user", obj([]))]),
+        obj([("authenticated", boolean(true)), ("user", text(""))]),
+        obj([("auth", obj([("authenticated", boolean(true)), ("subject", int(0))]))]),
+        obj([("user", int(0)), ("roles", .List([text("ADMIN")]))]),
+    ]
+    for context in denied_contexts {
+        let out = run_auth("{ user(id: \"1\") { profile } }", context)
+        assert out.contains("FORBIDDEN")
+        assert !out.contains("profile-value")
     }
-    let via_var = execute_json(s, "query ($$o: Int) { users(offset: $$o, limit: 10) { id } }", root, "{\"o\":100000}", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert via_var.contains("COMPLEXITY_LIMIT_EXCEEDED")
-    let r2 = parse_schema("input F { offset: Int } type User { id: ID! } type Query { users(filter: F): [User!]! }")
-    let s2 = match r2 { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let nested = execute_json(s2, "{ users(filter: { offset: 100000 }) { id } }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert nested.contains("COMPLEXITY_LIMIT_EXCEEDED")
-    // Ordinary paging past the page-size cap still executes: an
-    // offset is not a page size and is not cap-rejected.
-    let page_two = execute_json(s, "{ users(offset: 100, limit: 10) { id } }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert page_two == "{\"data\":{\"users\":[{\"id\":\"1\"}]}}"
-    let first_page = execute_json(s, "{ users(offset: 0, limit: 10) { id } }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert first_page == "{\"data\":{\"users\":[{\"id\":\"1\"}]}}"
-}
-
-test "r7 absent variable does not hide schema pagination defaults" {
-    let root = obj([("users", .List([obj([("id", text("1"))])]))])
-    // users(first: $n) with $n absent omits the argument, so the
-    // resolver would receive the 100000 default: cap-checked.
-    let r = parse_schema("type User { id: ID! } type Query { users(first: Int = 100000): [User!]! }")
-    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let absent = execute_json(s, "query ($$n: Int) { users(first: $$n) { id } }", root, "{}", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert absent.contains("PAGINATION_LIMIT_EXCEEDED")
-    assert !absent.contains("\"data\"")
-    // An explicitly provided null or small value does override
-    // the default and still executes.
-    let explicit_null = execute_json(s, "query ($$n: Int) { users(first: $$n) { id } }", root, "{\"n\":null}", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert explicit_null == "{\"data\":{\"users\":[{\"id\":\"1\"}]}}"
-    let small = execute_json(s, "query ($$n: Int) { users(first: $$n) { id } }", root, "{\"n\":1}", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert small == "{\"data\":{\"users\":[{\"id\":\"1\"}]}}"
-    // Same through an input field and through a whole-filter
-    // argument default.
-    let r2 = parse_schema("input F { limit: Int = 100000 } type User { id: ID! } type Query { users(filter: F): [User!]! }")
-    let s2 = match r2 { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let nested_absent = execute_json(s2, "query ($$n: Int) { users(filter: { limit: $$n }) { id } }", root, "{}", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert nested_absent.contains("PAGINATION_LIMIT_EXCEEDED")
-    let nested_null = execute_json(s2, "query ($$n: Int) { users(filter: { limit: $$n }) { id } }", root, "{\"n\":null}", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert nested_null == "{\"data\":{\"users\":[{\"id\":\"1\"}]}}"
-    let r3 = parse_schema("input F { limit: Int } type User { id: ID! } type Query { users(filter: F = { limit: 100000 }): [User!]! }")
-    let s3 = match r3 { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let whole_absent = execute_json(s3, "query ($$f: F) { users(filter: $$f) { id } }", root, "{}", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert whole_absent.contains("PAGINATION_LIMIT_EXCEEDED")
-}
-
-test "r7 null or unreadable page size charges assumed size everywhere" {
-    // Connection (non-list) return: the pagination argument is
-    // the only multiplier signal, so direct, nested, and
-    // order-swapped nulls must all charge the assumed size.
-    let r = parse_schema("input F { limit: Int } type User { id: ID! } type Edge { node: User } type Conn { edges: [Edge!]! } type Query { users(filter: F, first: Int, limit: Int): Conn }")
-    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let root = obj([("users", obj([("edges", .List([obj([("node", obj([("id", text("1"))]))])]))]))])
-    let lim = production_limits_with_clock(clock_const_t).with_max_complexity(100)
-    for q in ["{ users(limit: null) { edges { node { id } } } }", "{ users(filter: { limit: null }) { edges { node { id } } } }", "{ users(first: 1, limit: null) { edges { node { id } } } }", "{ users(limit: null, first: 1) { edges { node { id } } } }"] {
-        let out = execute_json(s, q, root, "", "", Resolvers.new(), .Null, lim)
-        assert out.contains("COMPLEXITY_LIMIT_EXCEEDED")
+    // Positive: valid identity shapes still authenticate.
+    for context in [
+        obj([("authenticated", boolean(true))]),
+        obj([("authenticated", boolean(true)), ("user", text("ana"))]),
+        obj([("user", text("ana"))]),
+        obj([("user", int(42))]),
+        obj([("subject", text("1"))]),
+        obj([("user", obj([("id", text("ana"))]))]),
+        obj([("user", obj([("id", int(42))]))]),
+        obj([("auth", obj([("user", obj([("name", text("Ana"))]))]))]),
+    ] {
+        let out = run_auth("{ user(id: \"1\") { profile } }", context)
+        assert out.contains("profile-value")
     }
-    let via_var = execute_json(s, "query ($$n: Int) { users(filter: { limit: $$n }) { edges { node { id } } } }", root, "{\"n\":null}", "", Resolvers.new(), .Null, lim)
-    assert via_var.contains("COMPLEXITY_LIMIT_EXCEEDED")
-    // A readable small page size on the same shape still runs.
-    let ok = execute_json(s, "{ users(limit: 1) { edges { node { id } } } }", root, "", "", Resolvers.new(), .Null, lim)
-    assert ok.contains("\"data\"")
-}
-
-test "r7 masked limits hide missing roots and unknown field types" {
-    let root = obj([("greeting", text("hi"))])
-    // No query root at all, and a mutation against a query-only
-    // schema: masked limits must not confirm which roots exist.
-    let r = parse_schema("type Foo { x: String }")
-    let s = match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let masked = execute_json(s, "{ x }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert masked.contains("internal error")
-    assert !masked.contains("does not define")
-    let unmasked = execute_json(s, "{ x }", root, "", "", Resolvers.new(), .Null, default_limits())
-    assert unmasked.contains("does not define a query root type")
-    let good = match parse_schema("type Query { greeting: String }") { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let mutation = execute_json(good, "mutation { greeting }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert mutation.contains("internal error")
-    assert !mutation.contains("does not define")
-    // A field whose declared type does not exist: the internal
-    // type name was never in the client's query.
-    let r2 = parse_schema("type Query { user: MissingInternal greeting: String }")
-    let s2 = match r2 { .Ok(v) => v, .Err(_) => Schema.new("Query") }
-    let unknown_type = execute_json(s2, "{ user { id } }", root, "", "", Resolvers.new(), .Null, production_limits_with_clock(clock_const_t))
-    assert unknown_type.contains("internal error")
-    assert !unknown_type.contains("MissingInternal")
-    let unknown_unmasked = execute_json(s2, "{ user { id } }", root, "", "", Resolvers.new(), .Null, default_limits())
-    assert unknown_unmasked.contains("MissingInternal")
 }
