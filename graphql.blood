@@ -2734,16 +2734,19 @@ pub fn operation_complexity(doc: Document, op: Operation) -> u64 {
 //
 // A field costs 1 (100 for __schema/__type) plus its children's
 // cost times a multiplier: the pagination argument when one is
-// present (first/last/limit/count/take/pageSize/page_size/perPage/
-// per_page, directly or inside an input object), an assumed list
-// size of 10 for other list fields outside the introspection
-// types, and 1 otherwise. So users(first: 100) { friends(first:
-// 100) { name } } costs 1 + 100 * (1 + 100 * 1), not 3.
-// Pagination values above max_page_size, or negative, are errors
-// collected during measurement. A pagination variable whose value
-// is not known yet (validate without variables) weighs as 1;
-// execute re-measures with the coerced variables before any
-// resolver runs, so variable-driven page sizes cannot slip past.
+// present (the page-size names in is_pagination_arg, plus
+// offset/skip charged by rows scanned, directly or inside an
+// input object), an assumed list size of 10 for other list
+// fields outside the introspection types, and 1 otherwise. So
+// users(first: 100) { friends(first: 100) { name } } costs
+// 1 + 100 * (1 + 100 * 1), not 3. Page-size values above
+// max_page_size, and negative pagination or offset values, are
+// errors collected during measurement. A pagination variable
+// whose value is not known yet (validate without variables)
+// weighs as 1 unless a schema default will take its place, in
+// which case that default is measured; execute re-measures with
+// the coerced variables before any resolver runs, so
+// variable-driven page sizes cannot slip past.
 
 const DEFAULT_LIST_MULTIPLIER: u64 = 10
 const INTROSPECTION_WEIGHT: u64 = 100
@@ -2754,6 +2757,25 @@ fn is_pagination_arg(name: str) -> bool {
         || name == "perPage" || name == "per_page"
         || name == "pageLimit" || name == "page_limit"
         || name == "maxResults" || name == "max_results"
+        // r6: the same page size under the other names schemas
+        // commonly declare it with; size/rows/perpage/pagesize/
+        // maxCount/batchSize/numResults/limitCount at 100000
+        // previously rode past both the cap and the multiplier.
+        || name == "size" || name == "rows"
+        || name == "perpage" || name == "pagesize"
+        || name == "maxCount" || name == "max_count"
+        || name == "batchSize" || name == "batch_size"
+        || name == "numResults" || name == "num_results"
+        || name == "limitCount" || name == "limit_count"
+        // r7: offset-style arguments do not multiply the returned
+        // row count, but the rows they skip are still scanned, so
+        // they charge complexity (see check_pagination_value)
+        // instead of riding for the assumed list size or less.
+        || is_offset_arg(name)
+}
+
+fn is_offset_arg(name: str) -> bool {
+    name == "offset" || name == "skip"
 }
 
 fn check_pagination_value(label: str, value: i64, lim: Limits, mut errors: Vec<GqlError>) -> u64 {
@@ -2761,10 +2783,32 @@ fn check_pagination_value(label: str, value: i64, lim: Limits, mut errors: Vec<G
         errors.push(gql_error("pagination argument '${label}' must not be negative", "BAD_USER_INPUT"))
         return 1
     }
+    if is_offset_arg(label) {
+        // An offset past the page-size cap is ordinary paging
+        // (page two of a 100-row cap starts at offset 100), so it
+        // is not cap-rejected like a page size; it charges its
+        // scanned-row count against complexity instead, floored
+        // at the assumed list size so offset: 0 cannot suppress
+        // that charge for an otherwise unbounded list. Deep
+        // offsets are then bounded by max_complexity.
+        if value.to_u64() < DEFAULT_LIST_MULTIPLIER { return DEFAULT_LIST_MULTIPLIER }
+        return value.to_u64()
+    }
     if lim.max_page_size > 0 && value.to_u64() > lim.max_page_size {
         errors.push(gql_error("pagination argument '${label}' exceeds the maximum page size of ${lim.max_page_size}", "PAGINATION_LIMIT_EXCEEDED"))
     }
     value.to_u64()
+}
+
+// A pagination argument present but not a readable page size
+// (null, non-numeric text, a bool, an object, an empty list)
+// charges the assumed list size wherever it nests and whatever
+// other pagination arguments were provided, so the charge does
+// not depend on argument order or nesting depth: a resolver that
+// treats the unreadable value as unbounded is still bounded.
+fn note_assumed_page_size(mut found: bool, mut mult: u64) {
+    found = true
+    if DEFAULT_LIST_MULTIPLIER > mult { mult = DEFAULT_LIST_MULTIPLIER }
 }
 
 fn note_pagination(label: str, value: i64, lim: Limits, mut found: bool, mut mult: u64, mut errors: Vec<GqlError>) {
@@ -2779,21 +2823,39 @@ fn note_pagination(label: str, value: i64, lim: Limits, mut found: bool, mut mul
 // and cap-checked exactly like an Int, so the declared argument
 // type cannot be used to slip a page size past the cap.
 fn parse_pagination_text(t: str) -> (bool, i64) {
+    // Every numeric text shape a resolver might parse as a page
+    // size counts, not only plain digits: "1e5", "100000.0", and
+    // "100_000" previously read as unreadable (assumed-10 charge,
+    // no cap) while a resolver parsing them as numbers received
+    // 100000. The charset gate keeps "inf"/"nan"/hex text out;
+    // parse_f64 then rejects malformed shapes ("1.2.3", "1e").
     let body = t.trim()
     if body.is_empty() { return (false, 0) }
-    let neg = body.starts_with("-")
-    let digits = if neg || body.starts_with("+") { body[1..body.len()].clone() } else { body.clone() }
-    if digits.is_empty() { return (false, 0) }
-    let value: i64 = 0
+    let cleaned = ""
+    let has_digit = false
     let i: u64 = 0
     loop {
-        if i >= digits.len() { break }
-        let b = digits.byte(i)
-        if b < 48 || b > 57 { return (false, 0) }
-        if value < 1000000000 { value = value * 10 + (b.to_i64() - 48) }
+        if i >= body.len() { break }
+        let b = body.byte(i)
+        if b >= 48 && b <= 57 {
+            has_digit = true
+            cleaned.push(body[i..i + 1].clone())
+        } else if b == 95 {
+            // Underscore digit separator: dropped, as numeric
+            // parsers that accept it read through it.
+        } else if b == 46 || b == 101 || b == 69 || b == 43 || b == 45 {
+            cleaned.push(body[i..i + 1].clone())
+        } else {
+            return (false, 0)
+        }
         i = i + 1
     }
-    if neg { (true, 0 - value) } else { (true, value) }
+    if !has_digit || cleaned.is_empty() { return (false, 0) }
+    let parsed = try std.num.parse_f64(cleaned)
+    match parsed {
+        .Ok(f) => pagination_float_value(f),
+        .Err(_) => (false, 0),
+    }
 }
 
 fn pagination_float_value(f: f64) -> (bool, i64) {
@@ -2810,18 +2872,27 @@ fn note_pagination_value(label: str, value: Value, lim: Limits, depth: u64, mut 
         .Int(n) => note_pagination(label, n, lim, mut found, mut mult, mut errors),
         .Float(f) => {
             let pv = pagination_float_value(f)
-            if pv.0 { note_pagination(label, pv.1, lim, mut found, mut mult, mut errors) }
+            if pv.0 {
+                note_pagination(label, pv.1, lim, mut found, mut mult, mut errors)
+            } else {
+                note_assumed_page_size(mut found, mut mult)
+            }
         },
         .Text(t) => {
             let pv = parse_pagination_text(t)
-            if pv.0 { note_pagination(label, pv.1, lim, mut found, mut mult, mut errors) }
+            if pv.0 {
+                note_pagination(label, pv.1, lim, mut found, mut mult, mut errors)
+            } else {
+                note_assumed_page_size(mut found, mut mult)
+            }
         },
         .List(items) => {
+            if items.is_empty() { note_assumed_page_size(mut found, mut mult) }
             for item in items {
                 note_pagination_value(label, item, lim, depth + 1, mut found, mut mult, mut errors)
             }
         },
-        _ => {},
+        _ => note_assumed_page_size(mut found, mut mult),
     }
 }
 
@@ -2835,21 +2906,56 @@ fn variable_value_or_default(name: str, variables: Value, var_defs: Vec<Variable
     (false, Value.Null)
 }
 
+// An argument or input field whose whole value is a variable the
+// client did not provide (and that declares no default) is
+// omitted during coercion, so the schema default -- not the
+// variable -- is what the resolver receives. Measurement must
+// therefore treat it as unprovided and check that default; an
+// explicitly provided null is different and does override it.
+fn input_is_absent_variable(input: InputValue, variables: Value, var_defs: Vec<VariableDef>) -> bool {
+    match input {
+        .Variable(name) => !variable_value_or_default(name, variables, var_defs).0,
+        _ => false,
+    }
+}
+
 fn note_pagination_input(label: str, input: InputValue, variables: Value, var_defs: Vec<VariableDef>, lim: Limits, depth: u64, mut found: bool, mut mult: u64, mut errors: Vec<GqlError>) {
     if depth > MAX_NESTING { return }
     match input {
         .Int(n) => note_pagination(label, n, lim, mut found, mut mult, mut errors),
         .Float(f) => {
             let pv = pagination_float_value(f)
-            if pv.0 { note_pagination(label, pv.1, lim, mut found, mut mult, mut errors) }
+            if pv.0 {
+                note_pagination(label, pv.1, lim, mut found, mut mult, mut errors)
+            } else {
+                note_assumed_page_size(mut found, mut mult)
+            }
         },
         .Text(t) => {
             let pv = parse_pagination_text(t)
-            if pv.0 { note_pagination(label, pv.1, lim, mut found, mut mult, mut errors) }
+            if pv.0 {
+                note_pagination(label, pv.1, lim, mut found, mut mult, mut errors)
+            } else {
+                note_assumed_page_size(mut found, mut mult)
+            }
         },
         .List(items) => {
+            if items.is_empty() { note_assumed_page_size(mut found, mut mult) }
             for item in items {
-                note_pagination_input(label, item, variables, var_defs, lim, depth + 1, mut found, mut mult, mut errors)
+                // An absent variable inside a list materializes
+                // as null during coercion (no default applies
+                // there), so it charges the assumed size; an
+                // absent variable as the whole value is handled
+                // by the default checks in the callers.
+                let absent = match item {
+                    .Variable(name) => !variable_value_or_default(name, variables, var_defs).0,
+                    _ => false,
+                }
+                if absent {
+                    note_assumed_page_size(mut found, mut mult)
+                } else {
+                    note_pagination_input(label, item, variables, var_defs, lim, depth + 1, mut found, mut mult, mut errors)
+                }
             }
         },
         .Variable(name) => {
@@ -2858,7 +2964,7 @@ fn note_pagination_input(label: str, input: InputValue, variables: Value, var_de
                 note_pagination_value(label, resolved.1, lim, depth + 1, mut found, mut mult, mut errors)
             }
         },
-        _ => {},
+        _ => note_assumed_page_size(mut found, mut mult),
     }
 }
 
@@ -2881,7 +2987,13 @@ fn collect_pagination_input(schema: Schema, input: InputValue, type_name: str, v
                             let present = false
                             for pair in pairs {
                                 if pair.0 == fd.name {
-                                    present = true
+                                    // An absent variable omits the
+                                    // field, so the input default
+                                    // below is what coercion
+                                    // applies and must be checked.
+                                    if !input_is_absent_variable(pair.1, variables, var_defs) {
+                                        present = true
+                                    }
                                     if is_pagination_arg(fd.name) {
                                         note_pagination_input(fd.name, pair.1, variables, var_defs, lim, depth + 1, mut found, mut mult, mut errors)
                                     }
@@ -3011,25 +3123,12 @@ fn field_multiplier(schema: Schema, type_name: str, f: Field, variables: Value, 
             .None => {},
         }
         if is_pagination_arg(a.name) {
-            let before = found
+            // An unreadable page size charges the assumed list
+            // size inside note_pagination_input. An absent
+            // variable is the one exception: execute re-measures
+            // with the coerced variables, and an omitted argument
+            // falls back to the schema default checked below.
             note_pagination_input(a.name, a.value, variables, var_defs, lim, 0, mut found, mut mult, mut errors)
-            if !before && !found {
-                // Pagination argument present but not a readable
-                // page size (null, non-numeric text, an object):
-                // charge the assumed list size instead of letting
-                // children ride for free. An absent variable is
-                // the one exception: execute re-measures with the
-                // coerced variables, and an omitted argument falls
-                // back to the schema default checked below.
-                let absent_variable = match a.value {
-                    .Variable(name) => !variable_value_or_default(name, variables, var_defs).0,
-                    _ => false,
-                }
-                if !absent_variable {
-                    found = true
-                    if DEFAULT_LIST_MULTIPLIER > mult { mult = DEFAULT_LIST_MULTIPLIER }
-                }
-            }
         }
         collect_pagination_input(schema, a.value, arg_type, variables, var_defs, lim, 0, mut found, mut mult, mut errors)
     }
@@ -3044,7 +3143,15 @@ fn field_multiplier(schema: Schema, type_name: str, f: Field, variables: Value, 
                 if ad.has_default {
                     let provided = false
                     for a in f.args {
-                        if a.name == ad.name { provided = true }
+                        // users(first: $n) with $n absent omits
+                        // the argument, so this default is what
+                        // the resolver receives: check it like
+                        // an unprovided argument. An explicitly
+                        // provided value (null included) does
+                        // override the default and skips this.
+                        if a.name == ad.name && !input_is_absent_variable(a.value, variables, var_defs) {
+                            provided = true
+                        }
                     }
                     if !provided {
                         if is_pagination_arg(ad.name) {
@@ -3416,7 +3523,17 @@ fn validate_selections(schema: Schema, doc: Document, lim: Limits, var_defs: Vec
                         let base = base_type(fd.type_name)
                         let target = schema.find_type(base)
                         match target {
-                            .None => errors.push(error_at("field '${type_name}.${f.name}' has unknown type '${base}'", "GRAPHQL_VALIDATION_FAILED", f.line, f.column)),
+                            // The unknown type name is schema
+                            // shape the client never queried:
+                            // under masking the schema-side scan
+                            // already reports it as one generic
+                            // internal error, so do not repeat
+                            // the name here.
+                            .None => {
+                                if !lim.mask_errors {
+                                    errors.push(error_at("field '${type_name}.${f.name}' has unknown type '${base}'", "GRAPHQL_VALIDATION_FAILED", f.line, f.column))
+                                }
+                            },
                             .Some(td) => {
                                 if td.kind == "object" || td.kind == "interface" || td.kind == "union" {
                                     if f.selections.is_empty() {
@@ -4063,7 +4180,11 @@ fn validate_inner_cached(schema: Schema, doc: Document, operation_name: str, lim
     }
     let root = root_type_for(schema, op.kind)
     if root.is_empty() || schema.find_type(root).is_none() {
-        errors.push(gql_error("schema does not define a ${op.kind} root type", "GRAPHQL_VALIDATION_FAILED"))
+        // Schema shape, not the client's document: masked limits
+        // collapse it like the schema errors below instead of
+        // confirming which operation roots the server defines.
+        let shown = if lim.mask_errors { "internal error" } else { "schema does not define a ${op.kind} root type" }
+        errors.push(gql_error(shown, "GRAPHQL_VALIDATION_FAILED"))
         return errors
     }
     let measure_errors = Vec.new<GqlError>()
@@ -4092,7 +4213,20 @@ fn validate_inner_cached(schema: Schema, doc: Document, operation_name: str, lim
         // validation work on a document already known to be too big.
         return dedupe_errors(errors)
     }
-    for e in cache.validate_schema(schema, lim) { errors.push(e.clone()) }
+    // Schema-side errors describe the server's own schema shape
+    // (interface fields the client never queried, reserved type
+    // names, broken defaults), not the client's document: with
+    // masking on they collapse to one generic internal error
+    // instead of leaking internal names past introspection-off.
+    // Client-document validation errors below stay specific, as
+    // documented. validate() under masked limits masks the same
+    // way; call it with unmasked limits for schema diagnostics.
+    let schema_errors = cache.validate_schema(schema, lim)
+    if lim.mask_errors && !schema_errors.is_empty() {
+        errors.push(gql_error("internal error", "GRAPHQL_VALIDATION_FAILED"))
+    } else {
+        for e in schema_errors { errors.push(e.clone()) }
+    }
     let used_vars = Vec.new<str>()
     validate_directives(schema, lim, op.directives, op.kind, op.variables, mut errors, mut used_vars)
     for vd in op.variables {
@@ -4799,7 +4933,10 @@ fn complete_value(mut ex: Exec, type_name: str, value: Value, selections: Vec<Se
     let td = match ex.schema.find_type(base) {
         .Some(v) => v,
         .None => {
-            ex_error(mut ex, "unknown type '${base}'", "GRAPHQL_VALIDATION_FAILED", path)
+            // Schema shape again: do not name the internal type
+            // under masked limits.
+            let shown = if ex.lim.mask_errors { "internal error" } else { "unknown type '${base}'" }
+            ex_error(mut ex, shown, "GRAPHQL_VALIDATION_FAILED", path)
             return completed(.Null)
         },
     }
@@ -5196,7 +5333,11 @@ fn execute_inner_cached(schema: Schema, doc: Document, root: Value, variables: V
         .Err(e) => return request_error([e]),
     }
     if lim.timeout_ms > 0 && lim.clocks.is_empty() {
-        return request_error([gql_error("timeout is configured but no clock was supplied; attach one with with_clock so the deadline can be enforced", "TIMEOUT_CLOCK_REQUIRED")])
+        // Server misconfiguration, not a client error: masked
+        // limits answer the generic message (code kept), so the
+        // deployment detail stays server-side.
+        let shown = if lim.mask_errors { "internal error" } else { "timeout is configured but no clock was supplied; attach one with with_clock so the deadline can be enforced" }
+        return request_error([gql_error(shown, "TIMEOUT_CLOCK_REQUIRED")])
     }
     if !budget.started {
         budget.started = true
@@ -5384,7 +5525,8 @@ pub fn execute_persisted_json_with_authz(schema: Schema, registry: PersistedQuer
         }
     }
     if conflict {
-        return response_json(request_error([gql_error("persisted query registry contains conflicting entries for this hash", "PERSISTED_QUERY_MISMATCH")]))
+        let shown = if lim.mask_errors { "internal error" } else { "persisted query registry contains conflicting entries for this hash" }
+        return response_json(request_error([gql_error(shown, "PERSISTED_QUERY_MISMATCH")]))
     }
     if !found || hash.is_empty() {
         return response_json(request_error([gql_error("persisted query not found", "PERSISTED_QUERY_NOT_FOUND")]))

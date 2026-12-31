@@ -5,6 +5,60 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
+### Security
+
+- Differential-review hardening r7 (offset / null / masking
+  residual). Offset: `offset` / `skip` arguments (direct, nested
+  in input objects, variables, numeric text, defaults) now charge
+  their scanned-row count against complexity, floored at the
+  assumed list size, and negative offsets are rejected; they are
+  not page-size-cap rejected, so ordinary paging past the cap
+  (`offset: 100, limit: 10` under a 100 cap) still executes and
+  deep offsets are bounded by `max_complexity`. Null: a null or
+  unreadable page size charges the assumed list size wherever it
+  nests and whatever other pagination arguments were provided
+  (previously only a direct argument charged it, and only when
+  it came first, so `filter: { limit: null }` on a connection
+  type and `first: 1, limit: null` rode at multiplier 1), and an
+  argument or input field present only as a variable the client
+  did not provide no longer hides the schema default coercion
+  applies in its place (`users(first: $n)` with `$n` absent
+  against `first: Int = 100000` previously executed with the
+  default unchecked; an explicitly provided null or small value
+  still overrides it). Masking: a missing operation root and a
+  field whose declared type does not exist collapse to
+  `"internal error"` under masked limits instead of confirming
+  which roots the server defines or naming the internal type.
+  These can reject documents previous versions accepted (deep or
+  negative offsets, absent-variable defaults over the cap, and
+  complexity budgets that relied on uncharged null page sizes).
+
+### Security
+
+- Differential-review hardening r6 (masking / pagination /
+  introspection residual). Pagination: page sizes declared
+  under `size` / `rows` / `perpage` / `pagesize` / `maxCount` /
+  `max_count` / `batchSize` / `batch_size` / `numResults` /
+  `num_results` / `limitCount` / `limit_count` are now charged
+  and cap-checked like `first` / `limit` (at 100000 they
+  previously passed the production cap of 100 untouched), and
+  numeric text page sizes are recognized in every shape a
+  resolver might parse (`"1e5"`, `"100000.0"`, `"100_000"`),
+  not only plain digits. Masking: schema-shape errors and
+  server-misconfiguration errors (timeout without a clock,
+  conflicting persisted-query registry) collapse to
+  `"internal error"` under masked limits instead of leaking
+  internal schema names past introspection-off; client-document
+  validation and input errors stay specific, as documented.
+  Introspection-off was re-probed through aliases, inline and
+  named fragments, the mutation root, and unused fragments on
+  introspection types: already `INTROSPECTION_DISABLED`, now
+  pinned by a regression test. These can reject documents
+  previous versions accepted (oversized page sizes under the
+  new names or text shapes).
+
 ### Fixed
 
 - External audit (2026-12-31): explicit `authenticated: false`
@@ -247,8 +301,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## [0.1.0] - 2026-12-31
-
 ### Added
 
 - Query parser for operations, aliases, arguments, variables,
@@ -265,5 +317,13 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 - Depth and complexity limits measured after fragment expansion.
 - Structured error envelope with message, locations, path, and
   `extensions.code`; JSON variables in and JSON response out.
+
+### Known limitations
+
+- No network I/O of its own: the caller supplies the query and
+  variables and serves the response from its own transport.
+- Overlapping-fields conflicts wholly inside an unused fragment are
+  not checked (documented in the README; validation of unused
+  fragments can be opted out with `with_validate_unused_fragments(false)`).
 
 Tested with Blood toolchain 0.0.28.
