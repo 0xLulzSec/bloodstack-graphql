@@ -2059,6 +2059,10 @@ fn is_input_type(schema: Schema, type_name: str) -> bool {
 }
 
 fn count_value_nodes(lim: Limits, value: Value, label: str, depth: u64, mut state: CoerceState, mut errors: Vec<GqlError>) {
+    // Once a cap has tripped and been reported, stop traversing:
+    // walking the rest of a huge list/object only to re-check the
+    // same exceeded cap is unbounded work for a decided answer.
+    if state.reported { return }
     state.nodes = state.nodes + 1
     if lim.max_input_nodes > 0 && state.nodes > lim.max_input_nodes {
         if !state.reported {
@@ -2090,10 +2094,14 @@ fn count_value_nodes(lim: Limits, value: Value, label: str, depth: u64, mut stat
                 state.reported = true
                 errors.push(gql_error("${label} exceeds the maximum input list size of ${lim.max_input_list}", "BAD_USER_INPUT"))
             }
-            for item in items { count_value_nodes(lim, item, label, depth + 1, mut state, mut errors) }
+            for item in items {
+                if state.reported { break }
+                count_value_nodes(lim, item, label, depth + 1, mut state, mut errors)
+            }
         },
         .Object(pairs) => {
             for pair in pairs {
+                if state.reported { break }
                 coerce_charge_bytes(lim, pair.0.len() + 3, label, mut state, mut errors)
                 count_value_nodes(lim, pair.1, label, depth + 1, mut state, mut errors)
             }
@@ -2291,6 +2299,7 @@ fn coerce_typed_value(schema: Schema, lim: Limits, type_name: str, value: Value,
 // required (variables-in-allowed-position): nullability and list
 // structure must line up, and the named types must be identical.
 fn types_compatible(var_type: str, expected: str) -> bool {
+    if type_wrapper_depth(var_type) > MAX_NESTING || type_wrapper_depth(expected) > MAX_NESTING { return false }
     if is_non_null(expected) {
         if !is_non_null(var_type) { return false }
         return types_compatible(inner_type(var_type), inner_type(expected))
@@ -2734,48 +2743,45 @@ pub fn operation_complexity(doc: Document, op: Operation) -> u64 {
 //
 // A field costs 1 (100 for __schema/__type) plus its children's
 // cost times a multiplier: the pagination argument when one is
-// present (the page-size names in is_pagination_arg, plus
-// offset/skip charged by rows scanned, directly or inside an
-// input object), an assumed list size of 10 for other list
-// fields outside the introspection types, and 1 otherwise. So
-// users(first: 100) { friends(first: 100) { name } } costs
-// 1 + 100 * (1 + 100 * 1), not 3. Page-size values above
-// max_page_size, and negative pagination or offset values, are
-// errors collected during measurement. A pagination variable
-// whose value is not known yet (validate without variables)
-// weighs as 1 unless a schema default will take its place, in
-// which case that default is measured; execute re-measures with
-// the coerced variables before any resolver runs, so
-// variable-driven page sizes cannot slip past.
+// present (first/last/limit/count/take/pageSize/page_size/perPage/
+// per_page, directly or inside an input object), an assumed list
+// size of 10 for other list fields outside the introspection
+// types, and 1 otherwise. So users(first: 100) { friends(first:
+// 100) { name } } costs 1 + 100 * (1 + 100 * 1), not 3.
+// Pagination values above max_page_size, or negative, are errors
+// collected during measurement. A pagination variable whose value
+// is not known yet (validate without variables) weighs as 1;
+// execute re-measures with the coerced variables before any
+// resolver runs, so variable-driven page sizes cannot slip past.
 
 const DEFAULT_LIST_MULTIPLIER: u64 = 10
 const INTROSPECTION_WEIGHT: u64 = 100
 
+// Known pagination names are hard-capped by max_page_size wherever
+// they appear (direct argument, nested input field, or default).
+// The list is deliberately wide: size/page/offset/skip/rows and
+// friends are page-size spellings real APIs use, and leaving them
+// out let users(size: 100000) slip the cap entirely. A numeric
+// argument under a name not listed here is still charged as a
+// complexity multiplier on list-returning fields (see
+// charge_unknown_numeric_input), so renaming a page size cannot
+// make its cost invisible either; it is not hard-capped, because
+// its semantics are the schema author's, not known pagination.
 fn is_pagination_arg(name: str) -> bool {
     name == "first" || name == "last" || name == "limit" || name == "count"
         || name == "take" || name == "pageSize" || name == "page_size"
         || name == "perPage" || name == "per_page"
         || name == "pageLimit" || name == "page_limit"
         || name == "maxResults" || name == "max_results"
-        // r6: the same page size under the other names schemas
-        // commonly declare it with; size/rows/perpage/pagesize/
-        // maxCount/batchSize/numResults/limitCount at 100000
-        // previously rode past both the cap and the multiplier.
-        || name == "size" || name == "rows"
-        || name == "perpage" || name == "pagesize"
-        || name == "maxCount" || name == "max_count"
+        || name == "size" || name == "page" || name == "offset"
+        || name == "skip" || name == "rows"
+        || name == "rowCount" || name == "row_count"
         || name == "batchSize" || name == "batch_size"
-        || name == "numResults" || name == "num_results"
-        || name == "limitCount" || name == "limit_count"
-        // r7: offset-style arguments do not multiply the returned
-        // row count, but the rows they skip are still scanned, so
-        // they charge complexity (see check_pagination_value)
-        // instead of riding for the assumed list size or less.
-        || is_offset_arg(name)
-}
-
-fn is_offset_arg(name: str) -> bool {
-    name == "offset" || name == "skip"
+        || name == "chunkSize" || name == "chunk_size"
+        || name == "pageNum" || name == "page_num"
+        || name == "pageNumber" || name == "page_number"
+    // "n" is deliberately absent: too generic to hard-cap on scalar
+    // fields; list fields charge it as an unknown numeric below.
 }
 
 fn check_pagination_value(label: str, value: i64, lim: Limits, mut errors: Vec<GqlError>) -> u64 {
@@ -2783,32 +2789,10 @@ fn check_pagination_value(label: str, value: i64, lim: Limits, mut errors: Vec<G
         errors.push(gql_error("pagination argument '${label}' must not be negative", "BAD_USER_INPUT"))
         return 1
     }
-    if is_offset_arg(label) {
-        // An offset past the page-size cap is ordinary paging
-        // (page two of a 100-row cap starts at offset 100), so it
-        // is not cap-rejected like a page size; it charges its
-        // scanned-row count against complexity instead, floored
-        // at the assumed list size so offset: 0 cannot suppress
-        // that charge for an otherwise unbounded list. Deep
-        // offsets are then bounded by max_complexity.
-        if value.to_u64() < DEFAULT_LIST_MULTIPLIER { return DEFAULT_LIST_MULTIPLIER }
-        return value.to_u64()
-    }
     if lim.max_page_size > 0 && value.to_u64() > lim.max_page_size {
         errors.push(gql_error("pagination argument '${label}' exceeds the maximum page size of ${lim.max_page_size}", "PAGINATION_LIMIT_EXCEEDED"))
     }
     value.to_u64()
-}
-
-// A pagination argument present but not a readable page size
-// (null, non-numeric text, a bool, an object, an empty list)
-// charges the assumed list size wherever it nests and whatever
-// other pagination arguments were provided, so the charge does
-// not depend on argument order or nesting depth: a resolver that
-// treats the unreadable value as unbounded is still bounded.
-fn note_assumed_page_size(mut found: bool, mut mult: u64) {
-    found = true
-    if DEFAULT_LIST_MULTIPLIER > mult { mult = DEFAULT_LIST_MULTIPLIER }
 }
 
 fn note_pagination(label: str, value: i64, lim: Limits, mut found: bool, mut mult: u64, mut errors: Vec<GqlError>) {
@@ -2823,39 +2807,21 @@ fn note_pagination(label: str, value: i64, lim: Limits, mut found: bool, mut mul
 // and cap-checked exactly like an Int, so the declared argument
 // type cannot be used to slip a page size past the cap.
 fn parse_pagination_text(t: str) -> (bool, i64) {
-    // Every numeric text shape a resolver might parse as a page
-    // size counts, not only plain digits: "1e5", "100000.0", and
-    // "100_000" previously read as unreadable (assumed-10 charge,
-    // no cap) while a resolver parsing them as numbers received
-    // 100000. The charset gate keeps "inf"/"nan"/hex text out;
-    // parse_f64 then rejects malformed shapes ("1.2.3", "1e").
     let body = t.trim()
     if body.is_empty() { return (false, 0) }
-    let cleaned = ""
-    let has_digit = false
+    let neg = body.starts_with("-")
+    let digits = if neg || body.starts_with("+") { body[1..body.len()].clone() } else { body.clone() }
+    if digits.is_empty() { return (false, 0) }
+    let value: i64 = 0
     let i: u64 = 0
     loop {
-        if i >= body.len() { break }
-        let b = body.byte(i)
-        if b >= 48 && b <= 57 {
-            has_digit = true
-            cleaned.push(body[i..i + 1].clone())
-        } else if b == 95 {
-            // Underscore digit separator: dropped, as numeric
-            // parsers that accept it read through it.
-        } else if b == 46 || b == 101 || b == 69 || b == 43 || b == 45 {
-            cleaned.push(body[i..i + 1].clone())
-        } else {
-            return (false, 0)
-        }
+        if i >= digits.len() { break }
+        let b = digits.byte(i)
+        if b < 48 || b > 57 { return (false, 0) }
+        if value < 1000000000 { value = value * 10 + (b.to_i64() - 48) }
         i = i + 1
     }
-    if !has_digit || cleaned.is_empty() { return (false, 0) }
-    let parsed = try std.num.parse_f64(cleaned)
-    match parsed {
-        .Ok(f) => pagination_float_value(f),
-        .Err(_) => (false, 0),
-    }
+    if neg { (true, 0 - value) } else { (true, value) }
 }
 
 fn pagination_float_value(f: f64) -> (bool, i64) {
@@ -2872,27 +2838,18 @@ fn note_pagination_value(label: str, value: Value, lim: Limits, depth: u64, mut 
         .Int(n) => note_pagination(label, n, lim, mut found, mut mult, mut errors),
         .Float(f) => {
             let pv = pagination_float_value(f)
-            if pv.0 {
-                note_pagination(label, pv.1, lim, mut found, mut mult, mut errors)
-            } else {
-                note_assumed_page_size(mut found, mut mult)
-            }
+            if pv.0 { note_pagination(label, pv.1, lim, mut found, mut mult, mut errors) }
         },
         .Text(t) => {
             let pv = parse_pagination_text(t)
-            if pv.0 {
-                note_pagination(label, pv.1, lim, mut found, mut mult, mut errors)
-            } else {
-                note_assumed_page_size(mut found, mut mult)
-            }
+            if pv.0 { note_pagination(label, pv.1, lim, mut found, mut mult, mut errors) }
         },
         .List(items) => {
-            if items.is_empty() { note_assumed_page_size(mut found, mut mult) }
             for item in items {
                 note_pagination_value(label, item, lim, depth + 1, mut found, mut mult, mut errors)
             }
         },
-        _ => note_assumed_page_size(mut found, mut mult),
+        _ => {},
     }
 }
 
@@ -2906,56 +2863,21 @@ fn variable_value_or_default(name: str, variables: Value, var_defs: Vec<Variable
     (false, Value.Null)
 }
 
-// An argument or input field whose whole value is a variable the
-// client did not provide (and that declares no default) is
-// omitted during coercion, so the schema default -- not the
-// variable -- is what the resolver receives. Measurement must
-// therefore treat it as unprovided and check that default; an
-// explicitly provided null is different and does override it.
-fn input_is_absent_variable(input: InputValue, variables: Value, var_defs: Vec<VariableDef>) -> bool {
-    match input {
-        .Variable(name) => !variable_value_or_default(name, variables, var_defs).0,
-        _ => false,
-    }
-}
-
 fn note_pagination_input(label: str, input: InputValue, variables: Value, var_defs: Vec<VariableDef>, lim: Limits, depth: u64, mut found: bool, mut mult: u64, mut errors: Vec<GqlError>) {
     if depth > MAX_NESTING { return }
     match input {
         .Int(n) => note_pagination(label, n, lim, mut found, mut mult, mut errors),
         .Float(f) => {
             let pv = pagination_float_value(f)
-            if pv.0 {
-                note_pagination(label, pv.1, lim, mut found, mut mult, mut errors)
-            } else {
-                note_assumed_page_size(mut found, mut mult)
-            }
+            if pv.0 { note_pagination(label, pv.1, lim, mut found, mut mult, mut errors) }
         },
         .Text(t) => {
             let pv = parse_pagination_text(t)
-            if pv.0 {
-                note_pagination(label, pv.1, lim, mut found, mut mult, mut errors)
-            } else {
-                note_assumed_page_size(mut found, mut mult)
-            }
+            if pv.0 { note_pagination(label, pv.1, lim, mut found, mut mult, mut errors) }
         },
         .List(items) => {
-            if items.is_empty() { note_assumed_page_size(mut found, mut mult) }
             for item in items {
-                // An absent variable inside a list materializes
-                // as null during coercion (no default applies
-                // there), so it charges the assumed size; an
-                // absent variable as the whole value is handled
-                // by the default checks in the callers.
-                let absent = match item {
-                    .Variable(name) => !variable_value_or_default(name, variables, var_defs).0,
-                    _ => false,
-                }
-                if absent {
-                    note_assumed_page_size(mut found, mut mult)
-                } else {
-                    note_pagination_input(label, item, variables, var_defs, lim, depth + 1, mut found, mut mult, mut errors)
-                }
+                note_pagination_input(label, item, variables, var_defs, lim, depth + 1, mut found, mut mult, mut errors)
             }
         },
         .Variable(name) => {
@@ -2964,7 +2886,102 @@ fn note_pagination_input(label: str, input: InputValue, variables: Value, var_de
                 note_pagination_value(label, resolved.1, lim, depth + 1, mut found, mut mult, mut errors)
             }
         },
-        _ => note_assumed_page_size(mut found, mut mult),
+        _ => {},
+    }
+}
+
+// Shared traversal budget for pagination collection. Depth alone
+// does not bound this walk: a recursive input type whose absent
+// fields carry defaults (input A { a: A = {}, b: A = {} }) branches
+// at every level, so users(filter: {}) expanded 2^64 default nodes
+// inside measurement itself, before any complexity limit could
+// reject the query. Every collect_* entry spends one unit; when
+// the budget runs out the walk stops and measurement fails closed
+// with an error instead of expanding further. The budget follows
+// max_input_nodes when set, with a hard floor/ceiling fallback so
+// disabling input caps cannot re-enable the exponential walk.
+struct PaginationBudget {
+    remaining: u64
+    reported: bool
+}
+
+fn pagination_budget(lim: Limits) -> PaginationBudget {
+    let n = if lim.max_input_nodes > 0 { lim.max_input_nodes } else { 10000 }
+    PaginationBudget { remaining: n, reported: false }
+}
+
+fn pagination_spend(mut budget: PaginationBudget, mut errors: Vec<GqlError>) -> bool {
+    if budget.remaining == 0 {
+        if !budget.reported {
+            budget.reported = true
+            errors.push(gql_error("pagination measurement exceeds the maximum traversal budget; recursive input defaults expand too far to measure safely", "COMPLEXITY_LIMIT_EXCEEDED"))
+        }
+        return false
+    }
+    budget.remaining = budget.remaining - 1
+    true
+}
+
+// A numeric argument under an unrecognized name on a
+// list-returning field may still be a page size the resolver
+// honors (users(banana: 100000)); charge it as the complexity
+// multiplier so its cost is honest, without hard-capping a name
+// whose semantics are unknown. The assumed list size is the
+// floor, so a small or negative value cannot make children
+// cheaper than an unpaginated list field.
+fn charge_unknown_numeric_value(value: Value, depth: u64, mut found: bool, mut mult: u64) {
+    if depth > MAX_NESTING { return }
+    match value {
+        .Int(n) => {
+            if n > 0 {
+                found = true
+                let candidate = if n.to_u64() > DEFAULT_LIST_MULTIPLIER { n.to_u64() } else { DEFAULT_LIST_MULTIPLIER }
+                if candidate > mult { mult = candidate }
+            }
+        },
+        .Float(f) => {
+            let pv = pagination_float_value(f)
+            if pv.0 && pv.1 > 0 {
+                found = true
+                let candidate = if pv.1.to_u64() > DEFAULT_LIST_MULTIPLIER { pv.1.to_u64() } else { DEFAULT_LIST_MULTIPLIER }
+                if candidate > mult { mult = candidate }
+            }
+        },
+        .Text(t) => {
+            let pv = parse_pagination_text(t)
+            if pv.0 && pv.1 > 0 {
+                found = true
+                let candidate = if pv.1.to_u64() > DEFAULT_LIST_MULTIPLIER { pv.1.to_u64() } else { DEFAULT_LIST_MULTIPLIER }
+                if candidate > mult { mult = candidate }
+            }
+        },
+        .List(items) => {
+            for item in items {
+                charge_unknown_numeric_value(item, depth + 1, mut found, mut mult)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn charge_unknown_numeric_input(input: InputValue, variables: Value, var_defs: Vec<VariableDef>, depth: u64, mut found: bool, mut mult: u64) {
+    if depth > MAX_NESTING { return }
+    match input {
+        .Int(n) => charge_unknown_numeric_value(.Int(n), depth, mut found, mut mult),
+        .Float(f) => charge_unknown_numeric_value(.Float(f), depth, mut found, mut mult),
+        .Text(t) => charge_unknown_numeric_value(.Text(t.clone()), depth, mut found, mut mult),
+        .List(items) => {
+            for item in items {
+                charge_unknown_numeric_input(item, variables, var_defs, depth + 1, mut found, mut mult)
+            }
+        },
+        .Variable(name) => {
+            let resolved = variable_value_or_default(name, variables, var_defs)
+            if resolved.0 {
+                charge_unknown_numeric_value(resolved.1, depth + 1, mut found, mut mult)
+            }
+        },
+        _ => {},
     }
 }
 
@@ -2973,8 +2990,9 @@ fn note_pagination_input(label: str, input: InputValue, variables: Value, var_de
 // users(filter: {}) with input Filter { limit: Int = 100000 } is
 // charged (and cap-checked) for the page size the resolver will
 // actually receive, not for the empty literal the client sent.
-fn collect_pagination_input(schema: Schema, input: InputValue, type_name: str, variables: Value, var_defs: Vec<VariableDef>, lim: Limits, depth: u64, mut found: bool, mut mult: u64, mut errors: Vec<GqlError>) {
+fn collect_pagination_input(schema: Schema, input: InputValue, type_name: str, variables: Value, var_defs: Vec<VariableDef>, lim: Limits, depth: u64, mut budget: PaginationBudget, mut found: bool, mut mult: u64, mut errors: Vec<GqlError>) {
     if depth > MAX_NESTING { return }
+    if !pagination_spend(mut budget, mut errors) { return }
     match input {
         .Object(pairs) => {
             let td = schema.find_type(base_type(type_name))
@@ -2987,17 +3005,11 @@ fn collect_pagination_input(schema: Schema, input: InputValue, type_name: str, v
                             let present = false
                             for pair in pairs {
                                 if pair.0 == fd.name {
-                                    // An absent variable omits the
-                                    // field, so the input default
-                                    // below is what coercion
-                                    // applies and must be checked.
-                                    if !input_is_absent_variable(pair.1, variables, var_defs) {
-                                        present = true
-                                    }
+                                    present = true
                                     if is_pagination_arg(fd.name) {
                                         note_pagination_input(fd.name, pair.1, variables, var_defs, lim, depth + 1, mut found, mut mult, mut errors)
                                     }
-                                    collect_pagination_input(schema, pair.1, fd.type_name, variables, var_defs, lim, depth + 1, mut found, mut mult, mut errors)
+                                    collect_pagination_input(schema, pair.1, fd.type_name, variables, var_defs, lim, depth + 1, mut budget, mut found, mut mult, mut errors)
                                 }
                             }
                             if !present {
@@ -3006,7 +3018,7 @@ fn collect_pagination_input(schema: Schema, input: InputValue, type_name: str, v
                                     if is_pagination_arg(fd.name) {
                                         note_pagination_value(fd.name, dflt.1, lim, depth + 1, mut found, mut mult, mut errors)
                                     }
-                                    collect_pagination_value(schema, dflt.1, fd.type_name, lim, depth + 1, mut found, mut mult, mut errors)
+                                    collect_pagination_value(schema, dflt.1, fd.type_name, lim, depth + 1, mut budget, mut found, mut mult, mut errors)
                                 }
                             }
                         }
@@ -3019,27 +3031,28 @@ fn collect_pagination_input(schema: Schema, input: InputValue, type_name: str, v
                     if is_pagination_arg(pair.0) {
                         note_pagination_input(pair.0, pair.1, variables, var_defs, lim, depth + 1, mut found, mut mult, mut errors)
                     }
-                    collect_pagination_input(schema, pair.1, "", variables, var_defs, lim, depth + 1, mut found, mut mult, mut errors)
+                    collect_pagination_input(schema, pair.1, "", variables, var_defs, lim, depth + 1, mut budget, mut found, mut mult, mut errors)
                 }
             }
         },
         .Variable(name) => {
             let resolved = variable_value_or_default(name, variables, var_defs)
             if resolved.0 {
-                collect_pagination_value(schema, resolved.1, type_name, lim, depth + 1, mut found, mut mult, mut errors)
+                collect_pagination_value(schema, resolved.1, type_name, lim, depth + 1, mut budget, mut found, mut mult, mut errors)
             }
         },
         .List(items) => {
             for item in items {
-                collect_pagination_input(schema, item, inner_type(type_name), variables, var_defs, lim, depth + 1, mut found, mut mult, mut errors)
+                collect_pagination_input(schema, item, inner_type(type_name), variables, var_defs, lim, depth + 1, mut budget, mut found, mut mult, mut errors)
             }
         },
         _ => {},
     }
 }
 
-fn collect_pagination_value(schema: Schema, value: Value, type_name: str, lim: Limits, depth: u64, mut found: bool, mut mult: u64, mut errors: Vec<GqlError>) {
+fn collect_pagination_value(schema: Schema, value: Value, type_name: str, lim: Limits, depth: u64, mut budget: PaginationBudget, mut found: bool, mut mult: u64, mut errors: Vec<GqlError>) {
     if depth > MAX_NESTING { return }
+    if !pagination_spend(mut budget, mut errors) { return }
     match value {
         .Object(pairs) => {
             let td = schema.find_type(base_type(type_name))
@@ -3056,7 +3069,7 @@ fn collect_pagination_value(schema: Schema, value: Value, type_name: str, lim: L
                                     if is_pagination_arg(fd.name) {
                                         note_pagination_value(fd.name, pair.1, lim, depth + 1, mut found, mut mult, mut errors)
                                     }
-                                    collect_pagination_value(schema, pair.1, fd.type_name, lim, depth + 1, mut found, mut mult, mut errors)
+                                    collect_pagination_value(schema, pair.1, fd.type_name, lim, depth + 1, mut budget, mut found, mut mult, mut errors)
                                 }
                             }
                             if !present {
@@ -3065,7 +3078,7 @@ fn collect_pagination_value(schema: Schema, value: Value, type_name: str, lim: L
                                     if is_pagination_arg(fd.name) {
                                         note_pagination_value(fd.name, dflt.1, lim, depth + 1, mut found, mut mult, mut errors)
                                     }
-                                    collect_pagination_value(schema, dflt.1, fd.type_name, lim, depth + 1, mut found, mut mult, mut errors)
+                                    collect_pagination_value(schema, dflt.1, fd.type_name, lim, depth + 1, mut budget, mut found, mut mult, mut errors)
                                 }
                             }
                         }
@@ -3078,13 +3091,13 @@ fn collect_pagination_value(schema: Schema, value: Value, type_name: str, lim: L
                     if is_pagination_arg(pair.0) {
                         note_pagination_value(pair.0, pair.1, lim, depth + 1, mut found, mut mult, mut errors)
                     }
-                    collect_pagination_value(schema, pair.1, "", lim, depth + 1, mut found, mut mult, mut errors)
+                    collect_pagination_value(schema, pair.1, "", lim, depth + 1, mut budget, mut found, mut mult, mut errors)
                 }
             }
         },
         .List(items) => {
             for item in items {
-                collect_pagination_value(schema, item, inner_type(type_name), lim, depth + 1, mut found, mut mult, mut errors)
+                collect_pagination_value(schema, item, inner_type(type_name), lim, depth + 1, mut budget, mut found, mut mult, mut errors)
             }
         },
         _ => {},
@@ -3108,10 +3121,38 @@ fn list_depth(type_name: str) -> u64 {
     depth
 }
 
+// Total wrapper nesting ('[' and '!') in a type reference, counted
+// iteratively without slicing. SDL type references are bounded by
+// the parser, but builder schemas can hand in a reference nested
+// 100k deep; complete_value/coerce recurse per wrapper, so schema
+// validation rejects references past MAX_NESTING before execution.
+fn type_wrapper_depth(type_name: str) -> u64 {
+    let depth: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= type_name.len() { break }
+        let b = type_name.byte(i)
+        if b == 91 || b == 33 {
+            depth = depth + 1
+            if depth > MAX_NESTING { return depth }
+        }
+        i = i + 1
+    }
+    depth
+}
+
 fn field_multiplier(schema: Schema, type_name: str, f: Field, variables: Value, var_defs: Vec<VariableDef>, lim: Limits, mut errors: Vec<GqlError>) -> u64 {
     let found = false
     let mult: u64 = 0
+    let budget = pagination_budget(lim)
     let fd = field_def_for(schema, type_name, f.name)
+    let wrappers: u64 = 0
+    match fd {
+        .Some(def) => {
+            if !type_name.starts_with("__") { wrappers = list_depth(def.type_name) }
+        },
+        .None => {},
+    }
     for a in f.args {
         let arg_type = ""
         match fd {
@@ -3123,14 +3164,29 @@ fn field_multiplier(schema: Schema, type_name: str, f: Field, variables: Value, 
             .None => {},
         }
         if is_pagination_arg(a.name) {
-            // An unreadable page size charges the assumed list
-            // size inside note_pagination_input. An absent
-            // variable is the one exception: execute re-measures
-            // with the coerced variables, and an omitted argument
-            // falls back to the schema default checked below.
+            let before = found
             note_pagination_input(a.name, a.value, variables, var_defs, lim, 0, mut found, mut mult, mut errors)
+            if !before && !found {
+                // Pagination argument present but not a readable
+                // page size (null, non-numeric text, an object):
+                // charge the assumed list size instead of letting
+                // children ride for free. An absent variable is
+                // the one exception: execute re-measures with the
+                // coerced variables, and an omitted argument falls
+                // back to the schema default checked below.
+                let absent_variable = match a.value {
+                    .Variable(name) => !variable_value_or_default(name, variables, var_defs).0,
+                    _ => false,
+                }
+                if !absent_variable {
+                    found = true
+                    if DEFAULT_LIST_MULTIPLIER > mult { mult = DEFAULT_LIST_MULTIPLIER }
+                }
+            }
+        } else if wrappers > 0 {
+            charge_unknown_numeric_input(a.value, variables, var_defs, 0, mut found, mut mult)
         }
-        collect_pagination_input(schema, a.value, arg_type, variables, var_defs, lim, 0, mut found, mut mult, mut errors)
+        collect_pagination_input(schema, a.value, arg_type, variables, var_defs, lim, 0, mut budget, mut found, mut mult, mut errors)
     }
     // Every unprovided argument default is checked, even when
     // another pagination argument was provided: users(first: 1)
@@ -3143,31 +3199,18 @@ fn field_multiplier(schema: Schema, type_name: str, f: Field, variables: Value, 
                 if ad.has_default {
                     let provided = false
                     for a in f.args {
-                        // users(first: $n) with $n absent omits
-                        // the argument, so this default is what
-                        // the resolver receives: check it like
-                        // an unprovided argument. An explicitly
-                        // provided value (null included) does
-                        // override the default and skips this.
-                        if a.name == ad.name && !input_is_absent_variable(a.value, variables, var_defs) {
-                            provided = true
-                        }
+                        if a.name == ad.name { provided = true }
                     }
                     if !provided {
                         if is_pagination_arg(ad.name) {
                             note_pagination_value(ad.name, ad.default, lim, 0, mut found, mut mult, mut errors)
+                        } else if wrappers > 0 {
+                            charge_unknown_numeric_value(ad.default, 0, mut found, mut mult)
                         }
-                        collect_pagination_value(schema, ad.default, ad.type_name, lim, 0, mut found, mut mult, mut errors)
+                        collect_pagination_value(schema, ad.default, ad.type_name, lim, 0, mut budget, mut found, mut mult, mut errors)
                     }
                 }
             }
-        },
-        .None => {},
-    }
-    let wrappers: u64 = 0
-    match fd {
-        .Some(def) => {
-            if !type_name.starts_with("__") { wrappers = list_depth(def.type_name) }
         },
         .None => {},
     }
@@ -3523,17 +3566,7 @@ fn validate_selections(schema: Schema, doc: Document, lim: Limits, var_defs: Vec
                         let base = base_type(fd.type_name)
                         let target = schema.find_type(base)
                         match target {
-                            // The unknown type name is schema
-                            // shape the client never queried:
-                            // under masking the schema-side scan
-                            // already reports it as one generic
-                            // internal error, so do not repeat
-                            // the name here.
-                            .None => {
-                                if !lim.mask_errors {
-                                    errors.push(error_at("field '${type_name}.${f.name}' has unknown type '${base}'", "GRAPHQL_VALIDATION_FAILED", f.line, f.column))
-                                }
-                            },
+                            .None => errors.push(error_at("field '${type_name}.${f.name}' has unknown type '${base}'", "GRAPHQL_VALIDATION_FAILED", f.line, f.column)),
                             .Some(td) => {
                                 if td.kind == "object" || td.kind == "interface" || td.kind == "union" {
                                     if f.selections.is_empty() {
@@ -3777,6 +3810,7 @@ fn check_overlaps(schema: Schema, doc: Document, type_name: str, selections: Vec
 // interface subtype of the declared abstract type, recursively
 // through list wrappers.
 fn type_satisfies(schema: Schema, concrete: str, declared: str) -> bool {
+    if type_wrapper_depth(concrete) > MAX_NESTING || type_wrapper_depth(declared) > MAX_NESTING { return false }
     let c = concrete.trim()
     let d = declared.trim()
     if is_non_null(d) {
@@ -3826,6 +3860,16 @@ fn validate_schema_inputs(schema: Schema, lim: Limits, mut errors: Vec<GqlError>
         }
     }
     for td in schema.types {
+        for fd in td.fields {
+            if type_wrapper_depth(fd.type_name) > MAX_NESTING {
+                errors.push(gql_error("field '${td.name}.${fd.name}' type is nested too deeply (more than ${MAX_NESTING} wrappers)", "GRAPHQL_VALIDATION_FAILED"))
+            }
+            for ad in fd.args {
+                if type_wrapper_depth(ad.type_name) > MAX_NESTING {
+                    errors.push(gql_error("argument '${ad.name}' of field '${td.name}.${fd.name}' type is nested too deeply (more than ${MAX_NESTING} wrappers)", "GRAPHQL_VALIDATION_FAILED"))
+                }
+            }
+        }
         if td.name.starts_with("__") || td.name == "String" || td.name == "Int" || td.name == "Float" || td.name == "Boolean" || td.name == "ID" {
             errors.push(gql_error("type '${td.name}' uses a reserved name; built-in scalars and the '__' introspection namespace cannot be redefined", "GRAPHQL_VALIDATION_FAILED"))
         }
@@ -4180,11 +4224,7 @@ fn validate_inner_cached(schema: Schema, doc: Document, operation_name: str, lim
     }
     let root = root_type_for(schema, op.kind)
     if root.is_empty() || schema.find_type(root).is_none() {
-        // Schema shape, not the client's document: masked limits
-        // collapse it like the schema errors below instead of
-        // confirming which operation roots the server defines.
-        let shown = if lim.mask_errors { "internal error" } else { "schema does not define a ${op.kind} root type" }
-        errors.push(gql_error(shown, "GRAPHQL_VALIDATION_FAILED"))
+        errors.push(gql_error("schema does not define a ${op.kind} root type", "GRAPHQL_VALIDATION_FAILED"))
         return errors
     }
     let measure_errors = Vec.new<GqlError>()
@@ -4213,20 +4253,7 @@ fn validate_inner_cached(schema: Schema, doc: Document, operation_name: str, lim
         // validation work on a document already known to be too big.
         return dedupe_errors(errors)
     }
-    // Schema-side errors describe the server's own schema shape
-    // (interface fields the client never queried, reserved type
-    // names, broken defaults), not the client's document: with
-    // masking on they collapse to one generic internal error
-    // instead of leaking internal names past introspection-off.
-    // Client-document validation errors below stay specific, as
-    // documented. validate() under masked limits masks the same
-    // way; call it with unmasked limits for schema diagnostics.
-    let schema_errors = cache.validate_schema(schema, lim)
-    if lim.mask_errors && !schema_errors.is_empty() {
-        errors.push(gql_error("internal error", "GRAPHQL_VALIDATION_FAILED"))
-    } else {
-        for e in schema_errors { errors.push(e.clone()) }
-    }
+    for e in cache.validate_schema(schema, lim) { errors.push(e.clone()) }
     let used_vars = Vec.new<str>()
     validate_directives(schema, lim, op.directives, op.kind, op.variables, mut errors, mut used_vars)
     for vd in op.variables {
@@ -4472,13 +4499,44 @@ fn context_grants(context: Value, plural: str, singular: str) -> Vec<str> {
     out
 }
 
-fn context_identity_present(v: Value) -> bool {
+// A usable identity value: a non-empty string, a positive integer
+// id, or an object carrying one of those under a recognized
+// identity key. user: 0 / user: -1 (the conventional anonymous
+// sentinels), user: {}, and user: {anything: ...} without an
+// identity key are not an identity, however non-empty the object.
+fn context_identity_value_valid(v: Value) -> bool {
     match v {
         .Text(t) => !t.trim().is_empty(),
-        .Int(_) => true,
-        .Object(pairs) => !pairs.is_empty(),
+        .Int(n) => n > 0,
         _ => false,
     }
+}
+
+fn context_identity_present(v: Value) -> bool {
+    match v {
+        .Object(_) => {
+            for key in ["id", "sub", "subject", "user", "username", "name", "email"] {
+                if v.has(key) && context_identity_value_valid(v.get(key)) { return true }
+            }
+            false
+        },
+        _ => context_identity_value_valid(v),
+    }
+}
+
+// An identity key that is present but invalid (user: 0, user: "",
+// user: {}, subject: {id: 0}, user: false, ...) is a contradictory
+// context, not an absent one: it vetoes authenticated: true and
+// role/scope-derived authentication in context_authenticated,
+// exactly as authenticated: false vetoes stale identity. A context
+// that simply omits user/subject carries no such contradiction.
+fn context_identity_invalid_present(context: Value) -> bool {
+    for holder in [context.clone(), context.get("auth")] {
+        for key in ["user", "subject"] {
+            if holder.has(key) && !context_identity_present(holder.get(key)) { return true }
+        }
+    }
+    false
 }
 
 // An explicit authenticated: false (top level or under "auth") is
@@ -4498,6 +4556,7 @@ fn context_explicitly_unauthenticated(context: Value) -> bool {
 
 fn context_authenticated(context: Value) -> bool {
     if context_explicitly_unauthenticated(context) { return false }
+    if context_identity_invalid_present(context) { return false }
     match context.get("authenticated") {
         .Bool(b) => if b { return true },
         _ => {},
@@ -4933,10 +4992,7 @@ fn complete_value(mut ex: Exec, type_name: str, value: Value, selections: Vec<Se
     let td = match ex.schema.find_type(base) {
         .Some(v) => v,
         .None => {
-            // Schema shape again: do not name the internal type
-            // under masked limits.
-            let shown = if ex.lim.mask_errors { "internal error" } else { "unknown type '${base}'" }
-            ex_error(mut ex, shown, "GRAPHQL_VALIDATION_FAILED", path)
+            ex_error(mut ex, "unknown type '${base}'", "GRAPHQL_VALIDATION_FAILED", path)
             return completed(.Null)
         },
     }
@@ -5333,11 +5389,7 @@ fn execute_inner_cached(schema: Schema, doc: Document, root: Value, variables: V
         .Err(e) => return request_error([e]),
     }
     if lim.timeout_ms > 0 && lim.clocks.is_empty() {
-        // Server misconfiguration, not a client error: masked
-        // limits answer the generic message (code kept), so the
-        // deployment detail stays server-side.
-        let shown = if lim.mask_errors { "internal error" } else { "timeout is configured but no clock was supplied; attach one with with_clock so the deadline can be enforced" }
-        return request_error([gql_error(shown, "TIMEOUT_CLOCK_REQUIRED")])
+        return request_error([gql_error("timeout is configured but no clock was supplied; attach one with with_clock so the deadline can be enforced", "TIMEOUT_CLOCK_REQUIRED")])
     }
     if !budget.started {
         budget.started = true
@@ -5525,8 +5577,7 @@ pub fn execute_persisted_json_with_authz(schema: Schema, registry: PersistedQuer
         }
     }
     if conflict {
-        let shown = if lim.mask_errors { "internal error" } else { "persisted query registry contains conflicting entries for this hash" }
-        return response_json(request_error([gql_error(shown, "PERSISTED_QUERY_MISMATCH")]))
+        return response_json(request_error([gql_error("persisted query registry contains conflicting entries for this hash", "PERSISTED_QUERY_MISMATCH")]))
     }
     if !found || hash.is_empty() {
         return response_json(request_error([gql_error("persisted query not found", "PERSISTED_QUERY_NOT_FOUND")]))
@@ -6134,7 +6185,18 @@ fn json_escape_into(mut out: str, s: str) {
     }
 }
 
-fn value_json_into(mut out: str, v: Value) {
+// Depth-capped like every other traversal in this package
+// (MAX_NESTING): a resolver/builder Value nested tens of
+// thousands of levels must serialize as null past the cap
+// instead of exhausting the stack. Values produced through
+// execution are already depth-bounded by query/coercion caps,
+// so the cap only bites on direct value_json calls with
+// hand-built values.
+fn value_json_into(mut out: str, v: Value, depth: u64) {
+    if depth > MAX_NESTING {
+        out.push("null")
+        return
+    }
     match v {
         .Null => out.push("null"),
         .Bool(b) => out.push(if b { "true" } else { "false" }),
@@ -6157,7 +6219,7 @@ fn value_json_into(mut out: str, v: Value) {
             loop {
                 if i >= items.len() { break }
                 if i > 0 { out.push(",") }
-                value_json_into(mut out, items[i])
+                value_json_into(mut out, items[i], depth + 1)
                 i = i + 1
             }
             out.push("]")
@@ -6171,7 +6233,7 @@ fn value_json_into(mut out: str, v: Value) {
                 out.push("\"")
                 json_escape_into(mut out, pairs[i].0)
                 out.push("\":")
-                value_json_into(mut out, pairs[i].1)
+                value_json_into(mut out, pairs[i].1, depth + 1)
                 i = i + 1
             }
             out.push("}")
@@ -6181,7 +6243,7 @@ fn value_json_into(mut out: str, v: Value) {
 
 pub fn value_json(v: Value) -> str {
     let out = ""
-    value_json_into(mut out, v)
+    value_json_into(mut out, v, 0)
     out
 }
 
