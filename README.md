@@ -6,10 +6,11 @@ introspection, structured errors, and production limits: weighted
 complexity with pagination caps, response and input caps, a
 cooperative timeout, optional introspection shutdown, and error
 masking.
-No dependencies beyond the standard library and no network I/O of its
-own: the caller hands in a query string plus variable values and gets
-a response value or a JSON response string back, ready to serve from
-any transport.
+No dependencies beyond the standard library. The caller hands in a
+query string plus variable values and gets a response value or a JSON
+response string back, ready to serve from any transport -- or use the
+built-in loopback HTTP transport (`http_listen_loopback` /
+`http_serve_n`, below).
 
 ## What it covers
 
@@ -292,6 +293,35 @@ any transport.
   `parse_json` and `value_json` are exposed for callers wiring their
   own transport. Duplicate JSON object keys are rejected, never
   first-wins or last-wins.
+- **Loopback HTTP transport.** `handle_http_request` parses one raw
+  HTTP/1.1 request strictly and fail-closed (POST only, exact
+  configured path, one Host and one Content-Length, no duplicate
+  headers, no obs-fold, no `Transfer-Encoding` / `Expect` /
+  `Upgrade`, JSON content type only, body exactly Content-Length --
+  trailing bytes and pipelining are rejected whole), caps header and
+  body sizes before execution, and answers generic error envelopes
+  that never echo request bytes, header values, JSON keys, or
+  variable values. Unknown request keys, `extensions` included, are
+  refused; batched arrays are off unless `allow_batch` is set.
+  `http_listen_loopback(port)` binds 127.0.0.1 by construction (no
+  host parameter to widen) and `http_serve_one` / `http_serve_n`
+  answer connections sequentially, enforcing the same caps while
+  reading -- an oversized declared body is answered 413 from the
+  head alone. There is no TLS in this package: this is not a
+  public-internet server, so put a TLS terminator you operate in
+  front of the loopback listener. Identity is never minted from the
+  wire: `Authorization` / `X-Roles` headers and identity-shaped
+  variables grant nothing by themselves. Supply the authenticated
+  context value, or `handle_http_request_with_context_hook` /
+  `http_serve_one_with_context_hook`, whose hook receives the
+  validated headers and returns the context after your own
+  credential check (a non-object return is unauthenticated).
+  `@auth`, depth/complexity/pagination caps, and error masking are
+  the executor's, unchanged by transport.
+  The listener is a linear value: `defer http_close(move listener)`
+  immediately after binding. A request that never
+  executed answers 400; an executed operation answers 200 even with
+  field errors.
 - **Batching under one aggregate budget.** `execute_json_batch`
   takes a JSON array of `{query, variables, operationName}` items.
   Batch size is capped, and aggregate complexity, aliases, and
@@ -481,6 +511,15 @@ Blood source. Queries arriving over the wire need no escaping.
 - `default_limits()`, `production_limits()`,
   `production_limits_with_clock(clock)`, and `limits(depth,
   complexity)` build limit sets, adjusted with `with_*` methods
+- `http_transport_config()` builds the transport config (path,
+  body/header caps, timeout, `allow_batch`);
+  `handle_http_request(raw, schema, root, resolvers, context,
+  limits, config) -> HttpResponse` and its `*_with_authz` /
+  `*_with_context_hook` variants parse and execute one raw request;
+  `http_response_wire(response)` renders the wire bytes;
+  `http_listen_loopback(port)`, `http_local_port(listener)`,
+  `http_serve_one(...)`, `http_serve_n(...)`, and `http_close(fd)`
+  serve real loopback sockets
 - Values are built with `text`, `int`, `float`, `boolean`, `list`,
   and `obj`; `Value.get` / `Value.has` read object entries
 
@@ -489,9 +528,14 @@ Blood source. Queries arriving over the wire need no escaping.
 Execution is synchronous and in-memory: resolvers return values
 directly, so resolver-level batching (DataLoader-style), caching,
 and I/O live in the caller's context value and resolver functions;
-request batching is `execute_json_batch` above. Subscriptions execute against a
+request batching is `execute_json_batch` above. The HTTP transport
+is loopback-only plain HTTP/1.1, one request per connection, served
+sequentially: no TLS, no keep-alive, no chunked bodies, no
+concurrent connection handling -- front it with your own TLS
+terminator / proxy for anything beyond loopback, and scale by
+running more processes behind it. Subscriptions execute against a
 subscription root type when one is defined; streaming delivery is
-the transport's job. Schema extensions (`extend type ...`) are
+not part of the HTTP transport. Schema extensions (`extend type ...`) are
 refused by `parse_schema`; merge definitions before parsing.
 Introspection type references are shallow beyond the queried type,
 which covers the standard introspection query shape. The timeout
@@ -529,8 +573,8 @@ in schema size.
 ## Development
 
 ```bash
-blood test   # 115 tests
+blood test   # 123 tests
 cd examples && blood run    # the example in main.blood
 ```
 
-Tested with Blood toolchain 0.0.28. MIT licensed; see `LICENSE`.
+Tested with Blood toolchain 0.0.29. MIT licensed; see `LICENSE`.

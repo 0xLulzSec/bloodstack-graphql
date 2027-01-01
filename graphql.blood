@@ -2,9 +2,10 @@ namespace bloodstack_graphql
 
 // GraphQL execution in pure Blood: query parsing, schema definition
 // (builder and SDL), resolver execution, introspection, structured
-// errors, and depth / complexity limits. No network I/O of its own:
-// the caller hands in a query string plus variable values and gets a
-// response value or a JSON response string back.
+// errors, and depth / complexity limits. The caller hands in a query string
+// plus variable values and gets a response value or a JSON response
+// string back; transport.blood adds a loopback HTTP transport over
+// the same executor.
 
 // ---------- values ----------
 

@@ -5,6 +5,26 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Loopback HTTP transport (`transport.blood`), eliminating the
+  no-network-I/O limitation: strict fail-closed HTTP/1.1 request
+  parsing (POST only, exact configured path, single Host /
+  Content-Length, no duplicate headers, obs-fold, transfer
+  encoding, or trailing bytes), header/body caps enforced before
+  execution and while reading from the socket (oversized declared
+  bodies answered 413 from the head alone), generic transport
+  errors that never echo request data, unknown request keys and
+  `extensions` refused, batching off unless explicitly enabled.
+  `http_listen_loopback` binds 127.0.0.1 by construction;
+  `http_serve_one` / `http_serve_n` serve sequentially, one
+  request per connection. No TLS: front it with a terminator you
+  operate. Identity is never minted from headers or variables --
+  the caller supplies the context or a per-request context hook --
+  so `@auth` fragment/variable/header bypass stays closed, and
+  depth/complexity/pagination caps apply unchanged. 8 new tests
+  (123 total), including a real loopback socket exchange.
+  `package.blood` gains `test_caps: [.Net, .Clock, .Scheduler]`;
+  library `caps` stay `[]`.
+
 - Audit 2026-12-31 (GraphQL-01..04 + cross-check): interface-field
   `@auth` spread-order bypass pinned by regression test (already
   closed upstream via interface-directive merging in
@@ -27,6 +47,11 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   defaults, and null/unreadable assumed-size charging. Offset /
   skip keep this branch's hard page-size cap in addition to
   main's scanned-row complexity charge (stricter than main).
+## [0.1.2] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
 
 ## [0.1.1] - 2027-01-01
 

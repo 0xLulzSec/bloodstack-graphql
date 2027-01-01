@@ -1,0 +1,341 @@
+namespace bloodstack_graphql
+
+// HTTP transport tests: strict request parsing, caps, @auth
+// through fragments/variables/headers, context hook, and a real
+// loopback socket exchange (forked server, raw client, named
+// checks, 15s deadline -- no retry/skip).
+
+fn http_test_schema() -> Schema {
+    let r = parse_schema("
+        interface Node { id: ID! secret: String @auth(role: \"ADMIN\") }
+        type User implements Node {
+            id: ID!
+            name: String
+            secret: String @auth(role: \"ADMIN\")
+            friends(first: Int = 2): [User!]!
+        }
+        type Query {
+            greeting: String!
+            user(id: ID!): User
+            node(id: ID!): Node
+            users(first: Int): [User!]!
+        }
+    ")
+    match r { .Ok(v) => v, .Err(_) => Schema.new("Query") }
+}
+
+fn http_resolve_secret(parent: Value, args: Value, context: Value) -> Result<Value, str> {
+    .Ok(text("resolver-secret-value"))
+}
+
+fn http_test_root() -> Value {
+    let ana = obj([("__typename", text("User")), ("id", text("1")), ("name", text("Ana")), ("secret", text("parent-secret-value")), ("friends", .List(Vec.new<Value>()))])
+    obj([("greeting", text("hi")), ("user", ana.clone()), ("node", ana.clone()), ("users", .List([ana.clone()]))])
+}
+
+fn http_test_resolvers() -> Resolvers {
+    let resolvers = Resolvers.new()
+    resolvers.add("User", "secret", http_resolve_secret)
+    resolvers
+}
+
+fn http_raw(body: str) -> str {
+    "POST /graphql HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+}
+
+fn http_raw_extra(body: str, extra: str) -> str {
+    "POST /graphql HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n${extra}\r\n${body}"
+}
+
+fn http_handle(body: str, context: Value) -> HttpResponse {
+    handle_http_request(http_raw(body), http_test_schema(), http_test_root(), http_test_resolvers(), context, default_limits(), http_transport_config())
+}
+
+test "http transport executes a valid POST with variables and operation name" {
+    let body = "{\"query\":\"query GetUser($$id: ID!) { user(id: $$id) { id name } greeting }\",\"variables\":{\"id\":\"1\"},\"operationName\":\"GetUser\"}"
+    let resp = http_handle(body, .Null)
+    assert resp.status == 200
+    assert resp.body == "{\"data\":{\"user\":{\"id\":\"1\",\"name\":\"Ana\"},\"greeting\":\"hi\"}}"
+    let wire = http_response_wire(resp)
+    assert wire.starts_with("HTTP/1.1 200 OK\r\n")
+    assert wire.contains("Content-Type: application/json\r\n")
+    assert wire.contains("Connection: close\r\n")
+    // Null variables / operationName are accepted as absent.
+    let resp2 = http_handle("{\"query\":\"{ greeting }\",\"variables\":null,\"operationName\":null}", .Null)
+    assert resp2.status == 200 && resp2.body.contains("\"greeting\":\"hi\"")
+    // Charset parameter on the JSON content type is accepted.
+    let body3 = "{\"query\":\"{ greeting }\"}"
+    let raw3 = "POST /graphql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body3.len()}\r\n\r\n${body3}"
+    let resp3 = handle_http_request(raw3, http_test_schema(), http_test_root(), http_test_resolvers(), .Null, default_limits(), http_transport_config())
+    assert resp3.status == 200
+}
+
+test "http transport rejects malformed JSON and request shapes without echo" {
+    let secret = "hunter2-secret-value"
+    let bad_json = http_handle("{\"query\":\"{ greeting }\",\"variables\":{\"password\":\"${secret}\"}", .Null)
+    assert bad_json.status == 400
+    assert !bad_json.body.contains(secret)
+    assert !bad_json.body.contains("password")
+    // Unknown keys and extensions (APQ shape) refuse, unexecuted.
+    let ext = http_handle("{\"query\":\"{ greeting }\",\"extensions\":{\"persistedQuery\":{\"sha256Hash\":\"${secret}\"}}}", .Null)
+    assert ext.status == 400 && !ext.body.contains(secret) && !ext.body.contains("greeting\":\"hi")
+    let unknown = http_handle("{\"query\":\"{ greeting }\",\"auth\":{\"roles\":[\"ADMIN\"]}}", .Null)
+    assert unknown.status == 400 && !unknown.body.contains("ADMIN")
+    // Wrong shapes for every field.
+    assert http_handle("{\"query\":42}", .Null).status == 400
+    assert http_handle("{\"variables\":{}}", .Null).status == 400
+    assert http_handle("{\"query\":\"  \"}", .Null).status == 400
+    assert http_handle("{\"query\":\"{ greeting }\",\"variables\":\"{\\\"id\\\":\\\"1\\\"}\"}", .Null).status == 400
+    assert http_handle("{\"query\":\"{ greeting }\",\"variables\":[1]}", .Null).status == 400
+    assert http_handle("{\"query\":\"{ greeting }\",\"operationName\":7}", .Null).status == 400
+    assert http_handle("\"{ greeting }\"", .Null).status == 400
+    assert http_handle("", .Null).status == 400
+    // Duplicate JSON keys never first/last-wins.
+    assert http_handle("{\"query\":\"{ greeting }\",\"query\":\"{ user(id:\\\"1\\\") { secret } }\"}", .Null).status == 400
+}
+
+test "http transport head parsing is strict and fail closed" {
+    let body = "{\"query\":\"{ greeting }\"}"
+    let schema = http_test_schema()
+    let root = http_test_root()
+    let resolvers = http_test_resolvers()
+    let cfg = http_transport_config()
+    let lim = default_limits()
+    // Method / path / version.
+    assert handle_http_request("GET /graphql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}", schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 405
+    assert handle_http_request("POST /graphql?query={greeting} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}", schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 404
+    assert handle_http_request("POST http://127.0.0.1/graphql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}", schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 404
+    assert handle_http_request("POST /graphql HTTP/1.0\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}", schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 400
+    // Bare LF, obs-fold, duplicate headers, smuggling headers.
+    assert handle_http_request("POST /graphql HTTP/1.1\nHost: x\nContent-Type: application/json\nContent-Length: ${body.len()}\n\n${body}", schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 400
+    assert handle_http_request(http_raw_extra(body, "X-Test: a\r\n folded\r\n"), schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 400
+    assert handle_http_request(http_raw_extra(body, "Host: other\r\n"), schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 400
+    assert handle_http_request(http_raw_extra(body, "Content-Length: ${body.len()}\r\n"), schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 400
+    assert handle_http_request(http_raw_extra(body, "Transfer-Encoding: chunked\r\n"), schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 400
+    assert handle_http_request(http_raw_extra(body, "Expect: 100-continue\r\n"), schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 400
+    assert handle_http_request(http_raw_extra(body, "Content-Encoding: gzip\r\n"), schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 415
+    // Missing Host / Content-Type / Content-Length; wrong type.
+    assert handle_http_request("POST /graphql HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}", schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 400
+    assert handle_http_request("POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.len()}\r\n\r\n${body}", schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 400
+    assert handle_http_request("POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n${body}", schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 400
+    assert handle_http_request("POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\n\r\n${body}", schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 415
+    // Content-Length lies: short body, trailing pipelined bytes,
+    // non-numeric and signed lengths.
+    assert handle_http_request("POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len() + 5}\r\n\r\n${body}", schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 400
+    let trailed = handle_http_request("${http_raw(body)}POST /graphql HTTP/1.1\r\n\r\n", schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone())
+    assert trailed.status == 400 && !trailed.body.contains("greeting\":\"hi")
+    assert handle_http_request("POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 12x\r\n\r\n${body}", schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 400
+    assert handle_http_request("POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: -1\r\n\r\n${body}", schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), cfg.clone()).status == 400
+    // Header count cap.
+    let small = http_transport_config()
+    small.max_headers = 2
+    assert handle_http_request(http_raw(body), schema.clone(), root.clone(), resolvers.clone(), .Null, lim.clone(), small).status == 431
+    // Invalid configured path fails closed, never guesses.
+    let bad_cfg = http_transport_config()
+    bad_cfg.path = "graphql?x=1".clone()
+    assert handle_http_request(http_raw(body), schema, root, resolvers, .Null, lim, bad_cfg).status == 500
+}
+
+test "http transport body cap and batch gate" {
+    let body = "{\"query\":\"{ greeting }\"}"
+    let cfg = http_transport_config()
+    cfg.max_body_bytes = 256
+    // Declared length past the cap: 413 from the head alone.
+    let declared = "POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 999999\r\n\r\n"
+    let resp = handle_http_request(declared, http_test_schema(), http_test_root(), http_test_resolvers(), .Null, default_limits(), cfg.clone())
+    assert resp.status == 413
+    // A real body past a small cap is likewise refused whole.
+    let big_query = "{\"query\":\"{ greeting } # padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding padding }\"}"
+    assert big_query.len() > 256
+    assert handle_http_request(http_raw(big_query), http_test_schema(), http_test_root(), http_test_resolvers(), .Null, default_limits(), cfg.clone()).status == 413
+    // Batch is off by default, on only when configured.
+    let batch = "[{\"query\":\"{ greeting }\"},{\"query\":\"{ greeting }\"}]"
+    assert http_handle(batch, .Null).status == 400
+    let batch_cfg = http_transport_config()
+    batch_cfg.allow_batch = true
+    let batched = handle_http_request(http_raw(batch), http_test_schema(), http_test_root(), http_test_resolvers(), .Null, default_limits(), batch_cfg)
+    assert batched.status == 200
+    assert batched.body.starts_with("[{\"data\":")
+    assert handle_http_request(http_raw("[{\"query\":1}]"), http_test_schema(), http_test_root(), http_test_resolvers(), .Null, default_limits(), batch_cfg.clone()).status == 200
+    assert handle_http_request(http_raw("[not json"), http_test_schema(), http_test_root(), http_test_resolvers(), .Null, default_limits(), batch_cfg).status == 400
+}
+
+test "http transport auth cannot be bypassed via fragment variable or header" {
+    // Named fragment, inline fragment, alias, and interface root:
+    // every route to the @auth field stays forbidden anonymously.
+    let queries = Vec.new<str>()
+    queries.push("{\"query\":\"{ user(id:\\\"1\\\") { ...Bits } } fragment Bits on User { secret }\"}")
+    queries.push("{\"query\":\"{ user(id:\\\"1\\\") { ... on User { secret } } }\"}")
+    queries.push("{\"query\":\"{ user(id:\\\"1\\\") { renamed: secret } }\"}")
+    queries.push("{\"query\":\"{ node(id:\\\"1\\\") { ... on User { secret } } }\"}")
+    queries.push("{\"query\":\"{ node(id:\\\"1\\\") { secret } }\"}")
+    for q in queries {
+        let resp = http_handle(q, .Null)
+        assert resp.body.contains("FORBIDDEN")
+        assert !resp.body.contains("secret-value")
+    }
+    // Variables named like identity grant nothing.
+    let var_bypass = http_handle("{\"query\":\"query($$show: Boolean!) { user(id:\\\"1\\\") { secret @include(if: $$show) } }\",\"variables\":{\"show\":true,\"roles\":[\"ADMIN\"],\"auth\":{\"roles\":[\"ADMIN\"]},\"authenticated\":true}}", obj([("roles", .List([text("MEMBER")]))]))
+    assert var_bypass.body.contains("FORBIDDEN")
+    assert !var_bypass.body.contains("secret-value")
+    // Headers mint no identity with a fixed anonymous context.
+    let body = "{\"query\":\"{ user(id:\\\"1\\\") { secret } }\"}"
+    let raw = http_raw_extra(body, "Authorization: Bearer ADMIN\r\nX-Roles: ADMIN\r\n")
+    let resp = handle_http_request(raw, http_test_schema(), http_test_root(), http_test_resolvers(), .Null, default_limits(), http_transport_config())
+    assert resp.body.contains("FORBIDDEN")
+    assert !resp.body.contains("secret-value")
+    // The same query with a real ADMIN context succeeds.
+    let admin = http_handle(body, obj([("roles", .List([text("ADMIN")]))]))
+    assert admin.status == 200
+    assert admin.body.contains("resolver-secret-value")
+}
+
+fn http_context_for(headers: Value) -> Value {
+    if headers.get("authorization").as_text() == "Bearer test-admin-token" {
+        return obj([("roles", .List([text("ADMIN")]))])
+    }
+    obj(Vec.new<(str, Value)>())
+}
+
+fn http_context_bad(headers: Value) -> Value {
+    text("ADMIN")
+}
+
+test "http transport context hook derives identity per request" {
+    let body = "{\"query\":\"{ user(id:\\\"1\\\") { secret } }\"}"
+    let anon = handle_http_request_with_context_hook(http_raw(body), http_test_schema(), http_test_root(), http_test_resolvers(), http_context_for, default_limits(), http_transport_config(), Authz.new())
+    assert anon.body.contains("FORBIDDEN") && !anon.body.contains("secret-value")
+    let wrong = handle_http_request_with_context_hook(http_raw_extra(body, "Authorization: Bearer wrong-token\r\n"), http_test_schema(), http_test_root(), http_test_resolvers(), http_context_for, default_limits(), http_transport_config(), Authz.new())
+    assert wrong.body.contains("FORBIDDEN") && !wrong.body.contains("secret-value")
+    let admin = handle_http_request_with_context_hook(http_raw_extra(body, "Authorization: Bearer test-admin-token\r\n"), http_test_schema(), http_test_root(), http_test_resolvers(), http_context_for, default_limits(), http_transport_config(), Authz.new())
+    assert admin.status == 200 && admin.body.contains("resolver-secret-value")
+    // A hook returning a non-object is unauthenticated, not ADMIN.
+    let bad = handle_http_request_with_context_hook(http_raw(body), http_test_schema(), http_test_root(), http_test_resolvers(), http_context_bad, default_limits(), http_transport_config(), Authz.new())
+    assert bad.body.contains("FORBIDDEN") && !bad.body.contains("secret-value")
+}
+
+test "http transport keeps depth complexity and pagination caps" {
+    let deep = handle_http_request(http_raw("{\"query\":\"{ user(id:\\\"1\\\") { friends { friends { name } } } }\"}"), http_test_schema(), http_test_root(), http_test_resolvers(), .Null, limits(2, 1000), http_transport_config())
+    assert deep.status == 400 && deep.body.contains("DEPTH_LIMIT_EXCEEDED")
+    let aliases = "{\"query\":\"{ a: greeting b: greeting c: greeting d: greeting e: greeting f: greeting g: greeting h: greeting i: greeting j: greeting }\"}"
+    let complex = handle_http_request(http_raw(aliases), http_test_schema(), http_test_root(), http_test_resolvers(), .Null, limits(12, 5), http_transport_config())
+    assert complex.status == 400 && complex.body.contains("COMPLEXITY_LIMIT_EXCEEDED")
+    let page = http_handle("{\"query\":\"{ users(first: 100000) { name } }\"}", .Null)
+    assert page.status == 400 && page.body.contains("PAGINATION_LIMIT_EXCEEDED")
+    // Validation failure is 400, executed field error is 200.
+    let invalid = http_handle("{\"query\":\"{ nosuchfield }\"}", .Null)
+    assert invalid.status == 400
+}
+
+fn http_live_exchange(port: u64, raw: str) -> str
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 5, nsec: 0 })
+    let conn = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), timeout) {
+        .Ok(fd) => fd,
+        .Err(_) => return "FAIL:connect;",
+    }
+    match try std.sys.Net.set_nonblocking(conn, true) {
+        .Ok(_) => (),
+        .Err(_) => {
+            std.sys.Net.close_quiet(move conn)
+            return "FAIL:nonblocking;"
+        }
+    }
+    if !http_send_all(conn, raw, 5000) {
+        std.sys.Net.close_quiet(move conn)
+        return "FAIL:send;"
+    }
+    let buffer = Vec.new<u8>()
+    let stalls: u64 = 0
+    loop {
+        if stalls > 5000 { break }
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv(conn, mut chunk)?)
+        } catch { e => .Err(e) }
+        match got {
+            .Ok(n) => {
+                if n == 0 { break }
+                for b in chunk.into_vec() { buffer.push(b) }
+                stalls = 0
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { break }
+                stalls = stalls + 1
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move conn)
+    match http_bytes_to_str(buffer) {
+        .Some(v) => v,
+        .None => "FAIL:utf8;".clone(),
+    }
+}
+
+fn http_live_client(port: u64) -> str
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let summary = ""
+    let ok = http_live_exchange(port, http_raw("{\"query\":\"{ greeting }\"}"))
+    summary = if ok.starts_with("HTTP/1.1 200") && ok.contains("\"greeting\":\"hi\"") {
+        "${summary}ok:valid;"
+    } else { "${summary}FAIL:valid;" }
+    let bad = http_live_exchange(port, http_raw("{\"query\":\"{ greeting }\",\"variables\":{\"password\":\"hunter2-secret-value\"}"))
+    summary = if bad.starts_with("HTTP/1.1 400") && !bad.contains("hunter2") {
+        "${summary}ok:malformed;"
+    } else { "${summary}FAIL:malformed;" }
+    // Oversized declared body, head only: answered 413 without
+    // the client ever sending the body.
+    let over = http_live_exchange(port, "POST /graphql HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 999999\r\n\r\n")
+    summary = if over.starts_with("HTTP/1.1 413") {
+        "${summary}ok:oversize;"
+    } else { "${summary}FAIL:oversize;" }
+    let auth = http_live_exchange(port, http_raw("{\"query\":\"{ user(id:\\\"1\\\") { ...Bits } } fragment Bits on User { secret }\"}"))
+    summary = if auth.contains("FORBIDDEN") && !auth.contains("secret-value") {
+        "${summary}ok:auth-fragment;"
+    } else { "${summary}FAIL:auth-fragment;" }
+    summary
+}
+
+fn run_http_live_test() -> str
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let listener = match http_listen_loopback(0) {
+        .Ok(fd) => fd,
+        .Err(_) => return "FAIL:listen;",
+    }
+    defer http_close(move listener)
+    let port = match http_local_port(listener) {
+        .Ok(v) => v,
+        .Err(_) => return "FAIL:local-port;",
+    }
+    let summaries = ""
+    scope {
+        let server = fork {
+            match http_serve_n(listener, 4, http_test_schema(), http_test_root(), http_test_resolvers(), .Null, default_limits(), http_transport_config()) {
+                .Ok(n) => "served:${n};",
+                .Err(message) => "FAIL:serve-${message};",
+            }
+        }
+        let client = http_live_client(port)
+        let served = std.tasks.Task.join_ok(move server)
+        summaries = "client[${client}]server[${served}]"
+    }
+    summaries
+}
+
+test "http transport serves real loopback socket requests" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let summaries = try {
+            with_timeout(std.time.seconds(15)) { run_http_live_test() }
+        } catch { std.tasks.Timeout { .. } => "FAIL:deadline-http-live;" }
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:valid;")
+        assert summaries.contains("ok:malformed;")
+        assert summaries.contains("ok:oversize;")
+        assert summaries.contains("ok:auth-fragment;")
+        assert summaries.contains("served:4;")
+    }
+}

@@ -1,0 +1,713 @@
+namespace bloodstack_graphql
+
+// Real HTTP transport for GraphQL execution.
+//
+// Honest scope: plain HTTP/1.1 JSON over a LOOPBACK socket only.
+// http_listen_loopback binds 127.0.0.1 by construction -- there is
+// no host parameter to widen -- and there is no TLS in this
+// package, so nothing here is a public-internet server. Put a TLS
+// terminator / reverse proxy you operate in front of the loopback
+// listener, or keep using execute_json with your own transport.
+// One request per connection (Connection: close), sequential
+// serving: http_serve_n answers requests one at a time under
+// caller control, so shutdown and backpressure stay explicit.
+//
+// Request parsing is strict and fail-closed: POST only, exact
+// configured path (no query string, no absolute-form), HTTP/1.1,
+// exactly one Host and one Content-Length, no duplicate headers,
+// no obs-fold, no Transfer-Encoding / Expect / Upgrade, JSON
+// content type only, body length exactly Content-Length (trailing
+// bytes and pipelining are rejected, never reparsed). Header and
+// body sizes are capped before execution, and the socket reader
+// enforces the same caps while reading -- an oversized declared
+// Content-Length is answered 413 from the head alone, without
+// consuming the body. Transport errors are generic GraphQL error
+// envelopes: request bytes, header values, JSON keys, and variable
+// values are never echoed back.
+//
+// Identity is never minted from the wire. Headers (Authorization,
+// X-Roles, ...) and variables named roles/auth grant nothing by
+// themselves: the caller supplies the context value, or a context
+// hook that receives the validated headers as an object value and
+// returns the context after doing its own credential check. A hook
+// that returns a non-object yields an empty (unauthenticated)
+// context. @auth enforcement, depth/complexity/pagination caps,
+// and error masking are the executor's, unchanged by transport.
+
+pub struct HttpTransportConfig {
+    pub path: str
+    pub max_body_bytes: u64
+    pub max_header_bytes: u64
+    pub max_headers: u64
+    pub timeout_ms: u64
+    pub allow_batch: bool
+}
+
+pub fn http_transport_config() -> HttpTransportConfig {
+    HttpTransportConfig {
+        path: "/graphql".clone(),
+        max_body_bytes: 262144,
+        max_header_bytes: 16384,
+        max_headers: 64,
+        timeout_ms: 5000,
+        allow_batch: false,
+    }
+}
+
+// Fields are pub, so every use clamps: a mutated config cannot
+// mint an unbounded body/header budget or a zero/huge timeout.
+// An invalid path is not clamped into a guess; it fails closed
+// with a generic 500 at request time.
+fn clamped_http_config(c: HttpTransportConfig) -> HttpTransportConfig {
+    HttpTransportConfig {
+        path: c.path.clone(),
+        max_body_bytes: if c.max_body_bytes < 256 { 256 }
+            else if c.max_body_bytes > 4194304 { 4194304 }
+            else { c.max_body_bytes },
+        max_header_bytes: if c.max_header_bytes < 1024 { 1024 }
+            else if c.max_header_bytes > 65536 { 65536 }
+            else { c.max_header_bytes },
+        max_headers: if c.max_headers < 1 { 1 }
+            else if c.max_headers > 256 { 256 }
+            else { c.max_headers },
+        timeout_ms: if c.timeout_ms < 100 { 100 }
+            else if c.timeout_ms > 60000 { 60000 }
+            else { c.timeout_ms },
+        allow_batch: c.allow_batch,
+    }
+}
+
+fn http_path_valid(path: str) -> bool {
+    if path.is_empty() || path.len() > 512 { return false }
+    if !path.starts_with("/") { return false }
+    let i: u64 = 0
+    loop {
+        if i >= path.len() { break }
+        let b = path.byte(i)
+        // Printable ASCII except space, '?', '#', '%', and '\\':
+        // no query/fragment smuggling, no percent-decoding games
+        // (the target must match byte for byte), no backslash
+        // path confusion for any proxy in front.
+        if b < 33 || b > 126 || b == 63 || b == 35 || b == 37
+            || b == 92 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub struct HttpResponse {
+    pub status: u64
+    pub body: str
+}
+
+fn http_error_response(status: u64, message: str, code: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        body: response_json(request_error([gql_error(message, code)])),
+    }
+}
+
+fn http_reason(status: u64) -> str {
+    if status == 200 { return "OK".clone() }
+    if status == 400 { return "Bad Request".clone() }
+    if status == 404 { return "Not Found".clone() }
+    if status == 405 { return "Method Not Allowed".clone() }
+    if status == 408 { return "Request Timeout".clone() }
+    if status == 413 { return "Content Too Large".clone() }
+    if status == 415 { return "Unsupported Media Type".clone() }
+    if status == 431 { return "Request Header Fields Too Large".clone() }
+    if status == 500 { return "Internal Server Error".clone() }
+    "Error".clone()
+}
+
+// Render one response as HTTP/1.1 wire bytes (as text; the body is
+// JSON produced by this package). Fixed header set, no caller or
+// request data reflected into headers.
+pub fn http_response_wire(resp: HttpResponse) -> str {
+    let out = "HTTP/1.1 ${resp.status} ${http_reason(resp.status)}\r\n"
+    out.push("Content-Type: application/json\r\n")
+    out.push("Content-Length: ${resp.body.len()}\r\n")
+    if resp.status == 405 { out.push("Allow: POST\r\n") }
+    out.push("Cache-Control: no-store\r\n")
+    out.push("X-Content-Type-Options: nosniff\r\n")
+    out.push("Connection: close\r\n\r\n")
+    out.push(resp.body.clone())
+    out
+}
+
+fn http_bytes_to_str(move bytes: Vec<u8>) -> Option<str> {
+    match try std.bytes.Bytes.from_vec(bytes).to_str() {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+fn http_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            let width = char_width_at(s, i)
+            let j: u64 = 0
+            loop {
+                if j >= width { break }
+                out.push_byte(s.byte(i + j))
+                j = j + 1
+            }
+            i = i + width - 1
+        }
+        i = i + 1
+    }
+    match http_bytes_to_str(out.into_vec()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+fn http_header_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 33 || b == 35 || b == 36 || b == 37 || b == 38
+            || b == 39 || b == 42 || b == 43 || b == 45 || b == 46
+            || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn http_header_value_valid(value: str) -> bool {
+    if value.len() > 8192 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= value.len() { break }
+        let b = value.byte(i)
+        // No controls (CR/LF injection included), no DEL. HTAB is
+        // the only whitespace allowed inside a value.
+        if (b < 32 && b != 9) || b == 127 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn http_parse_u64_digits(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 10 { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return .None }
+        v = v * 10 + (c - 48).to_u64()
+        i = i + 1
+    }
+    .Some(v)
+}
+
+struct HttpHead {
+    method: str
+    target: str
+    headers: Vec<(str, str)>
+    content_length: u64
+    head_len: u64
+}
+
+// Parse and validate the request head (everything before the
+// blank line). Returns the head, or an error response. The body
+// is not looked at here, so the socket reader can reject from
+// the head alone.
+fn parse_http_head(raw: str, config: HttpTransportConfig) -> Result<HttpHead, HttpResponse> {
+    let head_end = (try raw.find("\r\n\r\n")).ok() ?? raw.len()
+    if head_end >= raw.len() {
+        return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+    }
+    if head_end > config.max_header_bytes {
+        return .Err(http_error_response(431, "request headers too large", "BAD_REQUEST"))
+    }
+    let head = raw[0..head_end].clone()
+    // A bare LF anywhere in the head is request-smuggling shape
+    // for anything in front of us: reject, never normalise.
+    let i: u64 = 0
+    loop {
+        if i >= head.len() { break }
+        let b = head.byte(i)
+        if b == 10 && (i == 0 || head.byte(i - 1) != 13) {
+            return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+        }
+        if b == 13 && (i + 1 >= head.len() || head.byte(i + 1) != 10) {
+            return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+        }
+        i = i + 1
+    }
+    let lines = head.split("\r\n")
+    if lines.is_empty() {
+        return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+    }
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 {
+        return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    if parts[2] != "HTTP/1.1" {
+        return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+    }
+    if method != "POST" {
+        return .Err(http_error_response(405, "method not allowed", "BAD_REQUEST"))
+    }
+    if target != config.path {
+        return .Err(http_error_response(404, "not found", "BAD_REQUEST"))
+    }
+    if lines.len() - 1 > config.max_headers {
+        return .Err(http_error_response(431, "too many request headers", "BAD_REQUEST"))
+    }
+    let headers = Vec.new<(str, str)>()
+    let host_seen = false
+    let content_length: Option<u64> = .None
+    let content_type_seen = false
+    let li: u64 = 1
+    loop {
+        if li >= lines.len() { break }
+        let line = lines[li]
+        if line.is_empty() {
+            return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+        }
+        let first = line.byte(0)
+        if first == 32 || first == 9 {
+            // obs-fold: rejected, never unfolded.
+            return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+        }
+        let colon = (try line.find(":")).ok() ?? line.len()
+        if colon == 0 || colon >= line.len() {
+            return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+        }
+        let name = http_ascii_lower(line[0..colon].clone())
+        let value = line[colon + 1..line.len()].trim().clone()
+        if !http_header_name_valid(name) || !http_header_value_valid(value) {
+            return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+        }
+        for seen in headers {
+            if seen.0 == name {
+                // Duplicate headers of any kind: two parsers could
+                // disagree on which one wins.
+                return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+            }
+        }
+        headers.push((name.clone(), value.clone()))
+        if name == "host" {
+            if value.is_empty() || value.contains(" ")
+                || value.contains("@") || value.contains("/") {
+                return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+            }
+            host_seen = true
+        } else if name == "content-length" {
+            match http_parse_u64_digits(value) {
+                .Some(v) => content_length = .Some(v),
+                .None => return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST")),
+            }
+        } else if name == "content-type" {
+            content_type_seen = true
+            let ct = http_ascii_lower(value)
+            if ct != "application/json"
+                && ct != "application/json;charset=utf-8"
+                && ct != "application/json; charset=utf-8" {
+                return .Err(http_error_response(415, "unsupported media type", "BAD_REQUEST"))
+            }
+        } else if name == "transfer-encoding" || name == "expect"
+            || name == "upgrade" || name == "trailer" || name == "te" {
+            return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+        } else if name == "content-encoding" {
+            if http_ascii_lower(value) != "identity" {
+                return .Err(http_error_response(415, "unsupported media type", "BAD_REQUEST"))
+            }
+        }
+        li = li + 1
+    }
+    if !host_seen || !content_type_seen {
+        return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+    }
+    let declared = match content_length {
+        .Some(v) => v,
+        .None => return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST")),
+    }
+    if declared > config.max_body_bytes {
+        return .Err(http_error_response(413, "request body too large", "BAD_REQUEST"))
+    }
+    .Ok(HttpHead {
+        method: method,
+        target: target,
+        headers: headers,
+        content_length: declared,
+        head_len: head_end + 4,
+    })
+}
+
+fn http_headers_value(headers: Vec<(str, str)>) -> Value {
+    let pairs = Vec.new<(str, Value)>()
+    for h in headers {
+        pairs.push((h.0.clone(), text(h.1)))
+    }
+    .Object(pairs)
+}
+
+fn http_execute_body(body: str, schema: Schema, root: Value, resolvers: Resolvers, context: Value, lim: Limits, config: HttpTransportConfig, authz: Authz) -> HttpResponse {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return http_error_response(400, "request body is not valid JSON", "BAD_REQUEST")
+    }
+    if trimmed.starts_with("[") {
+        if !config.allow_batch {
+            return http_error_response(400, "batched operations are not enabled", "BAD_REQUEST")
+        }
+        match parse_json(body) {
+            .Err(_) => return http_error_response(400, "request body is not valid JSON", "BAD_REQUEST"),
+            .Ok(v) => match v {
+                .List(_) => (),
+                _ => return http_error_response(400, "request body is not valid JSON", "BAD_REQUEST"),
+            },
+        }
+        let out = execute_json_batch_with_authz(schema, body, root, resolvers, context, lim, authz)
+        return HttpResponse { status: 200, body: out }
+    }
+    let parsed = match parse_json(body) {
+        .Ok(v) => v,
+        .Err(_) => return http_error_response(400, "request body is not valid JSON", "BAD_REQUEST"),
+    }
+    let pairs = match parsed {
+        .Object(ps) => ps.clone(),
+        _ => return http_error_response(400, "request body must be a JSON object", "BAD_REQUEST"),
+    }
+    let query = ""
+    let variables = Value.Object(Vec.new<(str, Value)>())
+    let operation_name = ""
+    for pair in pairs {
+        if pair.0 == "query" {
+            match pair.1 {
+                .Text(q) => query = q.clone(),
+                _ => return http_error_response(400, "invalid GraphQL request", "BAD_REQUEST"),
+            }
+        } else if pair.0 == "variables" {
+            match pair.1 {
+                .Null => (),
+                .Object(_) => variables = pair.1.clone(),
+                _ => return http_error_response(400, "invalid GraphQL request", "BAD_REQUEST"),
+            }
+        } else if pair.0 == "operationName" {
+            match pair.1 {
+                .Null => (),
+                .Text(n) => {
+                    if n.len() > 256 {
+                        return http_error_response(400, "invalid GraphQL request", "BAD_REQUEST")
+                    }
+                    operation_name = n.clone()
+                },
+                _ => return http_error_response(400, "invalid GraphQL request", "BAD_REQUEST"),
+            }
+        } else {
+            // Unknown keys -- extensions included -- are refused:
+            // an automatic-persisted-query payload or a smuggled
+            // auth object must not ride along unexamined. The key
+            // name is never echoed.
+            return http_error_response(400, "invalid GraphQL request", "BAD_REQUEST")
+        }
+    }
+    if query.trim().is_empty() {
+        return http_error_response(400, "invalid GraphQL request", "BAD_REQUEST")
+    }
+    let resp = execute_query_with_authz(schema, query, root, variables, operation_name, resolvers, context, lim, authz)
+    // GraphQL-over-HTTP shape: a request that never executed
+    // (parse/validation/coercion/limit rejection) is 400; an
+    // executed operation is 200 even with field errors.
+    let status: u64 = if resp.has_data { 200 } else { 400 }
+    HttpResponse { status: status, body: response_json(resp) }
+}
+
+fn handle_http_inner(raw: str, schema: Schema, root: Value, resolvers: Resolvers, fixed_context: Value, context_for: Option<fn(Value) -> Value>, lim: Limits, config_in: HttpTransportConfig, authz: Authz) -> HttpResponse {
+    let config = clamped_http_config(config_in)
+    if !http_path_valid(config.path) {
+        return http_error_response(500, "internal error", "INTERNAL_ERROR")
+    }
+    if raw.len() > config.max_header_bytes + config.max_body_bytes + 4 {
+        return http_error_response(413, "request body too large", "BAD_REQUEST")
+    }
+    let head = match parse_http_head(raw, config) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let available = raw.len() - head.head_len
+    if available < head.content_length {
+        return http_error_response(400, "malformed HTTP request", "BAD_REQUEST")
+    }
+    if available > head.content_length {
+        // Trailing bytes: pipelining / smuggling shape on a
+        // one-request connection. Reject whole, execute nothing.
+        return http_error_response(400, "malformed HTTP request", "BAD_REQUEST")
+    }
+    let body = raw[head.head_len..raw.len()].clone()
+    let context = match context_for {
+        .Some(hook) => {
+            let derived = hook(http_headers_value(head.headers))
+            match derived {
+                .Object(_) => derived.clone(),
+                _ => Value.Object(Vec.new<(str, Value)>()),
+            }
+        }
+        .None => fixed_context.clone(),
+    }
+    http_execute_body(body, schema, root, resolvers, context, lim, config, authz)
+}
+
+// Handle one complete HTTP request (head + body as text) against
+// a schema. Pure: no socket, so any transport that can hand over
+// the raw request can use it, and adversarial shapes are testable
+// without a network. The context is the caller's authenticated
+// identity value; headers never mint one.
+pub fn handle_http_request(raw: str, schema: Schema, root: Value, resolvers: Resolvers, context: Value, lim: Limits, config: HttpTransportConfig) -> HttpResponse {
+    handle_http_inner(raw, schema, root, resolvers, context, .None, lim, config, Authz.new())
+}
+
+pub fn handle_http_request_with_authz(raw: str, schema: Schema, root: Value, resolvers: Resolvers, context: Value, lim: Limits, config: HttpTransportConfig, authz: Authz) -> HttpResponse {
+    handle_http_inner(raw, schema, root, resolvers, context, .None, lim, config, authz)
+}
+
+// Like handle_http_request, but the context is derived per
+// request: context_for receives the validated headers as an
+// object value (lowercase names) and returns the context after
+// the caller's own credential check. Returning a non-object
+// yields an unauthenticated empty context.
+pub fn handle_http_request_with_context_hook(raw: str, schema: Schema, root: Value, resolvers: Resolvers, context_for: fn(Value) -> Value, lim: Limits, config: HttpTransportConfig, authz: Authz) -> HttpResponse {
+    handle_http_inner(raw, schema, root, resolvers, .Null, .Some(context_for), lim, config, authz)
+}
+
+// ---------- loopback socket serving ----------
+
+// Bind a loopback-only listener (127.0.0.1). Port 0 picks an
+// ephemeral port; read it back with http_local_port. There is
+// deliberately no host argument.
+// The listener is a linear value: defer http_close(move listener)
+// immediately after binding.
+pub fn http_listen_loopback(port: u64) -> Result<std.os.Fd, str>
+    needs { std.sys.Net }
+{
+    if port > 65535 {
+        return .Err("invalid port".clone())
+    }
+    match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(port.to_u16()),
+        std.sys.ListenOptions {}) {
+        .Ok(fd) => .Ok(move fd),
+        .Err(_) => .Err("cannot bind loopback listener".clone()),
+    }
+}
+
+pub fn http_local_port(listener: std.os.Fd) -> Result<u64, str>
+    needs { std.sys.Net }
+{
+    match try std.sys.Net.local_port(listener) {
+        .Ok(v) => .Ok(v.to_u64()),
+        .Err(_) => .Err("cannot read listener port".clone()),
+    }
+}
+
+pub fn http_close(move fd: std.os.Fd)
+    needs { std.sys.Net }
+{
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn http_send_all(fd: std.os.Fd, text: str, timeout_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let data = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    let offset: u64 = 0
+    let progress_ns = std.sys.Clock.wall().ns
+    loop {
+        if offset >= data.len() { return true }
+        let sent: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, data, offset)?)
+        } catch { e => .Err(e) }
+        match sent {
+            .Ok(n) => {
+                if n == 0 { return false }
+                offset = offset + n
+                progress_ns = std.sys.Clock.wall().ns
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return false }
+                if (std.sys.Clock.wall().ns - progress_ns) / 1000000
+                    >= timeout_ms.to_i64() {
+                    return false
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+}
+
+// Read one request under the config caps. Answers from the head
+// alone when the head already proves rejection (oversized
+// declared body, smuggling shape), so a hostile body is never
+// consumed to learn it was unwanted. The head is located and
+// decoded at the byte level, so a multi-byte character split
+// across reads inside the body is waited for, not rejected;
+// a body that is still invalid UTF-8 at its declared length
+// fails closed. Returns the raw request text, or an error
+// response to send.
+fn http_find_head_end(bytes: Vec<u8>) -> Option<u64> {
+    if bytes.len() < 4 { return .None }
+    let i: u64 = 0
+    loop {
+        if i + 4 > bytes.len() { break }
+        if bytes[i] == 13 && bytes[i + 1] == 10
+            && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn http_read_request(fd: std.os.Fd, config: HttpTransportConfig) -> Result<str, HttpResponse>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let buffer = Vec.new<u8>()
+    let cap = config.max_header_bytes + config.max_body_bytes + 4
+    let progress_ns = std.sys.Clock.wall().ns
+    loop {
+        match http_find_head_end(buffer) {
+            .Some(head_end) => {
+                let head_bytes = Vec.new<u8>()
+                let i: u64 = 0
+                loop {
+                    if i >= head_end { break }
+                    head_bytes.push(buffer[i])
+                    i = i + 1
+                }
+                let head_text = match http_bytes_to_str(head_bytes) {
+                    .Some(v) => v,
+                    .None => return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST")),
+                }
+                match parse_http_head("${head_text}\r\n\r\n", config) {
+                    .Err(resp) => return .Err(resp),
+                    .Ok(head) => {
+                        let total = head.head_len + head.content_length
+                        if buffer.len() >= total {
+                            match http_bytes_to_str(buffer.clone()) {
+                                // Exact or trailing: the pure
+                                // handler decides (trailing is
+                                // rejected there, whole).
+                                .Some(text) => return .Ok(text),
+                                .None => return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST")),
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {
+                if buffer.len() > config.max_header_bytes + 4 {
+                    return .Err(http_error_response(431, "request headers too large", "BAD_REQUEST"))
+                }
+            }
+        }
+        if buffer.len() > cap {
+            return .Err(http_error_response(413, "request body too large", "BAD_REQUEST"))
+        }
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv(fd, mut chunk)?)
+        } catch { e => .Err(e) }
+        match got {
+            .Ok(n) => {
+                if n == 0 {
+                    // EOF: complete requests returned above; this
+                    // is a truncated or empty request.
+                    return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+                }
+                for b in chunk.into_vec() { buffer.push(b) }
+                progress_ns = std.sys.Clock.wall().ns
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    return .Err(http_error_response(400, "malformed HTTP request", "BAD_REQUEST"))
+                }
+                if (std.sys.Clock.wall().ns - progress_ns) / 1000000
+                    >= config.timeout_ms.to_i64() {
+                    return .Err(http_error_response(408, "request timeout", "BAD_REQUEST"))
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+}
+
+fn http_serve_one_inner(listener: std.os.Fd, schema: Schema, root: Value, resolvers: Resolvers, fixed_context: Value, context_for: Option<fn(Value) -> Value>, lim: Limits, config_in: HttpTransportConfig, authz: Authz) -> Result<u64, str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let config = clamped_http_config(config_in)
+    let conn = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => fd,
+        .Err(_) => return .Err("accept failed".clone()),
+    }
+    match try std.sys.Net.set_nonblocking(conn, true) {
+        .Ok(_) => (),
+        .Err(_) => {
+            std.sys.Net.close_quiet(move conn)
+            return .Err("cannot set connection nonblocking".clone())
+        }
+    }
+    let resp = match http_read_request(conn, config) {
+        .Ok(raw) => handle_http_inner(raw, schema, root, resolvers, fixed_context, context_for, lim, config, authz),
+        .Err(early) => early,
+    }
+    let status = resp.status
+    let _ = http_send_all(conn, http_response_wire(resp), config.timeout_ms)
+    std.sys.Net.close_quiet(move conn)
+    .Ok(status)
+}
+
+// Accept and answer exactly one connection on a loopback
+// listener. Returns the HTTP status served.
+pub fn http_serve_one(listener: std.os.Fd, schema: Schema, root: Value, resolvers: Resolvers, context: Value, lim: Limits, config: HttpTransportConfig) -> Result<u64, str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    http_serve_one_inner(listener, schema, root, resolvers, context, .None, lim, config, Authz.new())
+}
+
+pub fn http_serve_one_with_context_hook(listener: std.os.Fd, schema: Schema, root: Value, resolvers: Resolvers, context_for: fn(Value) -> Value, lim: Limits, config: HttpTransportConfig, authz: Authz) -> Result<u64, str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    http_serve_one_inner(listener, schema, root, resolvers, .Null, .Some(context_for), lim, config, authz)
+}
+
+// Answer up to count connections sequentially (clamped to
+// 1..10000). Stops at the first accept failure and reports how
+// many were served. The caller owns the loop beyond that: call
+// again, or close the listener to shut down.
+pub fn http_serve_n(listener: std.os.Fd, count: u64, schema: Schema, root: Value, resolvers: Resolvers, context: Value, lim: Limits, config: HttpTransportConfig) -> Result<u64, str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let want = if count < 1 { 1 } else if count > 10000 { 10000 } else { count }
+    let served: u64 = 0
+    loop {
+        if served >= want { break }
+        match http_serve_one(listener, schema.clone(), root.clone(), resolvers.clone(), context.clone(), lim.clone(), config.clone()) {
+            .Ok(_) => served = served + 1,
+            .Err(message) => {
+                if served == 0 { return .Err(message) }
+                break
+            }
+        }
+    }
+    .Ok(served)
+}

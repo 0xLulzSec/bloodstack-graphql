@@ -1,7 +1,8 @@
-/// GraphQL in pure Blood: query parsing, SDL and builder schemas, resolver execution, introspection, structured errors, and depth and complexity limits.
+/// GraphQL in pure Blood: query parsing, SDL and builder schemas, resolver execution, introspection, structured errors, depth and complexity limits, and a loopback HTTP transport.
 Package {
     name: "bloodstack_graphql"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: []
+    test_caps: [.Net, .Clock, .Scheduler]
     deps: []
 }

@@ -7,7 +7,7 @@ This package follows the
 Where this file is stricter, this file wins for this package.
 
 Blood is early pre-alpha, and this package inherits that reality.
-Nothing here is audited or certified. It parses and executes queries the caller hands it; transport, authentication, and per-field authorization in resolvers are the caller's. Depth/complexity limits and error masking reduce abuse surface but are not a substitute for resolver-level authorization checks (object- and field-level) or for disabling introspection where your deployment requires it.
+Nothing here is audited or certified. It parses and executes queries the caller hands it, and can serve them over its loopback-only HTTP transport (plain HTTP/1.1, no TLS -- front it with a terminator you operate for anything beyond loopback). Authentication is the caller's: the transport never mints identity from headers or variables, and per-field authorization in resolvers remains the caller's. Depth/complexity limits and error masking reduce abuse surface but are not a substitute for resolver-level authorization checks (object- and field-level) or for disabling introspection where your deployment requires it.
 Do not treat a green test or lint result from this package as a
 security audit of your own code.
 
@@ -19,11 +19,7 @@ Report it privately. If this repository's GitHub private
 vulnerability reporting form is enabled (Security tab → Report a
 vulnerability), use it. Otherwise use the private contact below.
 
-> Private security contact: **anonymous@rebirth666.com** — placeholder. The
-> owner must replace this line with a monitored private contact
-> route before the first public release; until then no private
-> contact route is claimed to exist, and that gap is a release
-> blocker, not a reason to disclose publicly.
+> Private security contact: **anonymous@rebirth666.com**
 
 A useful report includes:
 
@@ -76,7 +72,10 @@ Targets for an independently maintained project, not an SLA:
 - Capabilities (`caps`): none (`caps: []`)
 - FFI / native bridges: none
 - Dependencies: none (`deps: []`)
-- External services / data leaving the machine: none — no network I/O of its own; serving is the caller's declared capability
+- External services / data leaving the machine: none. The optional
+  HTTP transport binds loopback (127.0.0.1) only when the caller
+  invokes it under the caller's Net capability; it makes no
+  outbound connections
 
 Anything beyond this declared surface is a defect; report it as above.
 
