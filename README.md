@@ -95,7 +95,11 @@ any transport.
   plus its children's cost times a multiplier — the pagination
   argument (`first` / `last` / `limit` / `count` / `take` /
   `pageSize` / `page_size` / `perPage` / `per_page` /
-  `pageLimit` / `page_limit` / `maxResults` / `max_results`,
+  `pageLimit` / `page_limit` / `maxResults` / `max_results` /
+  `size` / `rows` / `perpage` / `pagesize` / `maxCount` /
+  `max_count` / `batchSize` / `batch_size` / `numResults` /
+  `num_results` / `limitCount` / `limit_count`, plus offset-style
+  `offset` / `skip` charged by rows scanned (below),
   directly or nested in an input object
   such as `filter: { limit: 10 }`) when one is present, an assumed
   list size of 10 for other list fields, and 1 otherwise, so
@@ -110,15 +114,25 @@ any transport.
   errors with `DEPTH_LIMIT_EXCEEDED` / `COMPLEXITY_LIMIT_EXCEEDED`
   / `PAGINATION_LIMIT_EXCEEDED` codes. Page sizes are recognized in
   every shape a schema might declare them — `Int`, `Float`
-  (`100000.0`), numeric `String` (`"100000"`), or a list of sizes —
+  (`100000.0`), numeric `String` (`"100000"`, `"1e5"`, `"100000.0"`,
+  `"100_000"`), or a list of sizes —
   and defaults are followed through input objects, so
   `users(filter: {})` against `input Filter { limit: Int = 100000 }`
   is charged for the page size coercion will actually apply; an
   unprovided pagination default is checked even when another
-  pagination argument is provided, `first: 0` still charges its
-  children once, a null or unreadable page size charges the assumed
-  list size, and nested list wrappers multiply (`[[User]]` is
-  10 x 10, not 10). Skipped selections
+  pagination argument is provided -- including when the argument
+  is present only as a variable the client did not provide, which
+  coercion omits in favour of that default (an explicitly
+  provided null or small value does override it) -- `first: 0`
+  still charges its children once, a null or unreadable page size
+  charges the assumed list size wherever it nests and whatever
+  other pagination arguments were provided, and nested list
+  wrappers multiply (`[[User]]` is 10 x 10, not 10). Offset-style
+  `offset` / `skip` arguments charge their scanned-row count
+  against complexity, floored at the assumed list size, and a
+  negative offset is rejected; this branch also hard-caps them at
+  `max_page_size` (stricter than main), so deep offsets report
+  both pagination and complexity breaches. Skipped selections
   (`@skip(if: true)` / `@include(if: false)`, including a variable
   flag whose declared default or provided value skips) are charged
   neither complexity, depth, aliases, nor pagination errors --
@@ -265,6 +279,14 @@ any transport.
   protected field (`FORBIDDEN`), an unknown field, and a literal
   argument error on a protected field remain distinguishable even
   with introspection off, as in standard GraphQL validation.
+  Schema-shape errors (an interface field the client never
+  queried, a reserved type name, a broken schema default, a
+  missing operation root, a field whose declared type does not
+  exist) and server-misconfiguration errors (a timeout with no
+  clock, a conflicting persisted-query registry) are not the
+  client's document, so masking collapses those to
+  `"internal error"` too, keeping the code; call `validate` with
+  unmasked limits for schema diagnostics.
 - **JSON in and out.** `execute_json` takes variables as a JSON
   object string and returns the response as a JSON string;
   `parse_json` and `value_json` are exposed for callers wiring their
@@ -360,7 +382,7 @@ any transport.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development version 0.1.1), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
 ```blood
 Dep { name: "bloodstack_graphql", source: .Path { path: "../bloodstack-graphql" }, caps: [] }
@@ -475,11 +497,13 @@ Introspection type references are shallow beyond the queried type,
 which covers the standard introspection query shape. The timeout
 is cooperative (checked between fields and list items), pagination
 weighting is name-based (the argument names listed above, wherever
-they nest in an input object): page-size arguments with other names
--- notably `size`, and offset-style `offset` / `skip`, which do not
-multiply the returned row count -- are not recognized, are charged
-only the assumed list multiplier, and must be capped by the schema
-or resolver if they bound work. `@auth` on a union type is rejected
+they nest in an input object): page-size arguments with other
+names are not hard-capped, but on list-returning fields an
+unknown numeric argument is charged as the complexity multiplier
+(floored at the assumed list size), so renaming a page size
+cannot make its cost invisible; cursor-style `after` / `before`
+arguments are opaque and likewise not charged beyond the assumed
+multiplier. `@auth` on a union type is rejected
 in SDL and only available through the builder API (where the
 fragment-trail policy is enforced). Unused fragments never
 execute; they are validated by default (above) unless
@@ -505,7 +529,7 @@ in schema size.
 ## Development
 
 ```bash
-blood test   # 99 tests
+blood test   # 115 tests
 cd examples && blood run    # the example in main.blood
 ```
 
