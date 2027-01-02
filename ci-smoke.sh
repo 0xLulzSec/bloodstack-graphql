@@ -43,7 +43,7 @@ cp -r "$PWD" "$TMP/ws/bloodstack-graphql"
 cat > "$TMP/ws/workspace.blood" <<'EOF'
 Workspace {
     members: ["consumer", "bloodstack-graphql"]
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
 }
 EOF
 cat > "$TMP/ws/consumer/package.blood" <<'EOF'

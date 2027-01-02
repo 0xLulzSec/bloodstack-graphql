@@ -1,7 +1,7 @@
 /// Runnable example for bloodstack_graphql; not part of the library.
 Package {
     name: "bloodstack_graphql_example"
-    version: "0.1.2"
+    version: "0.1.3"
     entry: "bloodstack_graphql.main"
     caps: [.Stdio]
     deps: [
